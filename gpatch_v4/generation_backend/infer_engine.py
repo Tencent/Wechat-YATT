@@ -3,22 +3,101 @@
 
 import asyncio
 import copy
+import dataclasses
+import json
 import math
 import os
 import sys
 import types
 from contextlib import nullcontext
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 import torch
 from packaging import version
 
 from gpatch_v4.configs.infer_engine_config import InferEngineConfig
+from gpatch_v4.core.constants import MODEL_ARCH
+from gpatch_v4.core.device import preprocess_before_build_sgl_engine
+from gpatch_v4.orches.flashinfer_cudart_fix import patch_ctypes_for_cudart_stub
 from gpatch_v4.utils.common_utils import log
 from gpatch_v4.utils.logging_utils import (
     configure_third_party_logging,
     redirect_stdio_fds_to_file,
 )
+
+# ---------------------------------------------------------------------------
+# SGLang noisy-logger suppression
+# ---------------------------------------------------------------------------
+# sglang's DeepseekV4ForCausalLM.load_weights() logs a WARNING listing every
+# "unloaded" param at the end of each call. During RL partial weight updates
+# (NCCL broadcast, one bucket at a time), this produces a ~66KB WARNING per
+# bucket × per TP rank — gigabytes of log per training run.
+#
+# sglang spawns scheduler subprocesses via mp.set_start_method("spawn"), so
+# parent-process setLevel() is NOT inherited. We use SGLANG_LOGGING_CONFIG_PATH
+# to inject a dictConfig that raises the noisy logger to ERROR.
+#
+# CRITICAL design decisions:
+# 1. The file is created once and NEVER deleted — sglang spawn subprocesses
+#    may call configure_logger() after sgl.Engine() returns; deleting the file
+#    causes sglang to raise an exception.
+# 2. We do NOT configure root logger handlers in the dictConfig. Doing so
+#    replaces gcore's handler chain (TeeStream / AtomicRecordHandler) with a
+#    plain StreamHandler, breaking gcore's log routing and causing hangs.
+#    By leaving root untouched, sglang's basicConfig(force=True) is skipped
+#    (early return), and gcore's existing root handlers remain intact.
+# 3. Only the specific noisy loggers get their level raised to ERROR.
+_sglang_log_config_path = None
+
+
+def _ensure_sglang_log_config():
+    """Set SGLANG_LOGGING_CONFIG_PATH to suppress noisy sglang model loggers.
+
+    Idempotent and safe to call before every sgl.Engine() creation.
+    """
+    global _sglang_log_config_path
+    if _sglang_log_config_path is not None:
+        return
+    # Respect a user-provided config path.
+    existing = os.environ.get("SGLANG_LOGGING_CONFIG_PATH")
+    if existing:
+        _sglang_log_config_path = existing
+        return
+
+    import json as _json
+    import tempfile as _tempfile
+
+    # dictConfig that ONLY sets specific logger levels.
+    # No "root" key → root logger handlers/level are left untouched.
+    # No "handlers" key → no new handlers are created.
+    # sglang's configure_logger() will still early-return (skipping
+    # basicConfig), but since we didn't touch root, gcore's handlers survive.
+    config = {
+        "version": 1,
+        "disable_existing_loggers": False,
+        "loggers":
+            {
+                "sglang.srt.models.deepseek_v4": {
+                    "level": "ERROR"
+                },
+                "sglang.srt.models.deepseek_v2": {
+                    "level": "ERROR"
+                },
+                "httpx": {
+                    "level": "WARNING"
+                },
+                "httpcore": {
+                    "level": "WARNING"
+                },
+            },
+    }
+
+    fd, path = _tempfile.mkstemp(suffix=".json", prefix="sglang_log_cfg_")
+    with os.fdopen(fd, "w") as f:
+        f.write(_json.dumps(config))
+
+    os.environ["SGLANG_LOGGING_CONFIG_PATH"] = path
+    _sglang_log_config_path = path
 
 
 class FakeSignal:
@@ -123,11 +202,19 @@ class InferEngine:
 
     SEED_ATTR: str = NotImplemented  # "seed" for vLLM, "sampling_seed" for sglang
 
-    def copy_sampling_params_with_seed_offset(self, sampling_params, offset: int):
-        """Return a deep copy of *sampling_params* with ``seed += offset``."""
+    def copy_sampling_params_with_seed_offset(self, sampling_params, offset: Optional[int] = None):
+        """Return a deep copy of *sampling_params* with ``seed += offset``.
+
+        If the current seed is ``None`` (random sampling), the copy is
+        returned without modifying the seed.
+        注意，允许 current 为 None，也就是 infer_engine_config.seed 为 None，当设置为 None 的时候，对齐
+        Roll 的行为
+        """
         params = copy.deepcopy(sampling_params)
         attr = self.SEED_ATTR
-        setattr(params, attr, getattr(params, attr) + offset)
+        current = getattr(params, attr)
+        if current is not None and offset is not None:
+            setattr(params, attr, current + offset)
         return params
 
     def set_sampling_params_seed(self, sampling_params, seed: int):
@@ -167,6 +254,7 @@ class InferEngine:
         infer_engine_config: InferEngineConfig,
         stop_at_token_id: int,
         logit_bias: Optional[dict[str | int, int]] = None,
+        is_eval: bool = False,
     ):
         """Build sampling parameters from an InferEngineConfig.
 
@@ -176,6 +264,8 @@ class InferEngine:
         stop_at_token_id : int
             Token ID that signals end of generation.
         logit_bias : dict, optional
+        is_eval : bool
+            Use ``eval_generate_params`` when set; otherwise ``generate_params``.
 
         Returns
         -------
@@ -183,18 +273,20 @@ class InferEngine:
             Sampling parameters.
         """
         # logit_bias: 尽可能不要使用这个东西。如果用了，这里打一个 warning，方便我们 debug 问题。
+        generate_params = infer_engine_config.resolve_generate_params(is_eval=is_eval)
+        top_k = generate_params.top_k
         return self.get_sampling_params(
             n=1,  # by passing vllm async llm issues
-            temperature=infer_engine_config.temperature,
-            top_k=infer_engine_config.top_k if infer_engine_config.top_k > 0 else -1,
-            top_p=infer_engine_config.top_p,
+            temperature=generate_params.temperature,
+            top_k=top_k if top_k > 0 else -1,
+            top_p=generate_params.top_p,
             max_tokens=infer_engine_config.generate_max_tokens,
             stop_token_ids=[stop_at_token_id],
             seed=infer_engine_config.seed,
             repetition_penalty=infer_engine_config.repetition_penalty,
             frequency_penalty=infer_engine_config.frequency_penalty,
             presence_penalty=infer_engine_config.presence_penalty,
-            min_p=infer_engine_config.min_p,
+            min_p=generate_params.min_p,
             logit_bias=logit_bias,
         )
 
@@ -227,6 +319,16 @@ class InferEngine:
     async def sleep(self, *args, **kwargs):
         raise NotImplementedError(f"infer_engine does not implement sleep")
 
+    async def release_kv_cache_for_weight_update(self):
+        raise NotImplementedError(
+            f"infer_engine does not implement release_kv_cache_for_weight_update"
+        )
+
+    async def resume_kv_cache_after_weight_update(self):
+        raise NotImplementedError(
+            f"infer_engine does not implement resume_kv_cache_after_weight_update"
+        )
+
     def update_engine_weight_by_model_idx(self, rm_model_idx):
         raise NotImplementedError(
             f"infer_engine does not implement update_gen_rm_weight_by_model_idx"
@@ -234,6 +336,10 @@ class InferEngine:
 
     async def update_weights(self, *args, **kwargs):
         raise NotImplementedError(f"infer_engine does not implement update_weights")
+
+    async def abort_all_requests(self):
+        """Abort all in-flight generation requests on this engine."""
+        raise NotImplementedError(f"infer_engine does not implement abort_all_requests")
 
     async def save_engine_ckpt(self, save_ckpt_path):
         raise NotImplementedError(f"infer_engine does not implement save_engine_ckpt")
@@ -319,12 +425,16 @@ class InferEngine:
         sgl_mamba_full_memory_ratio=None,
         sgl_mamba_scheduler_strategy=None,
         sgl_enable_spec_v2=False,
+        return_original_logprob=True,
         enable_return_routed_experts=False,
         apply_deterministic_mode=False,
         placement_type=None,
         pg_bundle_indices=None,
         base_gpu_id: Optional[int] = None,
         enable_mtp: bool = False,
+        seed: int = None,
+        model_override_args: Optional[Dict] = None,
+        model_arch: Optional[str] = None,
         **extra_infer_engine_config
     ):
         """Factory method to create an InferEngine from engine arguments.
@@ -349,6 +459,10 @@ class InferEngine:
             Role (``'sampler'``, ``'gen-rm'``, etc.).
         rm_idx : int, optional
             Reward-model index for gen-rm log sharding.
+        return_original_logprob : bool, optional
+            Wired from ``ppo.use_original_logprob``. True → raw
+            (pre-temperature) logprobs; False → processed
+            (post-temperature) logprobs.
         placement_type : str, optional
             Placement mode for lifecycle behavior.
 
@@ -362,13 +476,26 @@ class InferEngine:
         assert tp_rank is not None and engine_idx is not None
         assert placement_type is not None
 
+        if model_override_args:
+            log(f"model_override_args={model_override_args}")
+
         if infer_engine_impl == "vllm":
+            if model_override_args:
+                log(
+                    f"[WARNING] model_override_args is not supported for vllm backend, "
+                    f"ignoring: {model_override_args}"
+                )
             assert not enable_mtp, "enable mtp is not supported by vllm"
-            import vllm
-            from vllm.engine.arg_utils import AsyncEngineArgs
-            from vllm.v1.engine.async_llm import AsyncLLM
+            with patch_ctypes_for_cudart_stub():
+                import vllm
+                from vllm.engine.arg_utils import AsyncEngineArgs
+                from vllm.platforms import current_platform
+                from vllm.v1.engine.async_llm import AsyncLLM
 
             from gpatch_v4.generation_backend.vllm_engine import VllmEngine
+            from gpatch_v4.orches.flashinfer_cudart_fix import (
+                build_compilation_config_patch,
+            )
 
             # Must be called AFTER import vllm, because vllm's module-level
             # dictConfig() calls _clearExistingHandlers() which removes all
@@ -403,8 +530,9 @@ class InferEngine:
             )
             if use_mp:
                 gpu_ids_str = ",".join(str(base_gpu_id + i) for i in range(mp_size))
-                os.environ["CUDA_VISIBLE_DEVICES"] = gpu_ids_str
-                log(f"vllm mp backend: CUDA_VISIBLE_DEVICES={gpu_ids_str}")
+                env_name = current_platform.device_control_env_var  # 返回当前平台的 env var 名字
+                os.environ[env_name] = gpu_ids_str
+                log(f"vllm mp backend: {env_name}={gpu_ids_str}")
 
             attention_backend = InferEngine._map_sgl_attention_backend_to_vllm_attention_backend(
                 attention_backend
@@ -413,9 +541,36 @@ class InferEngine:
             mm_processor_kwargs = {}
             if use_fast:
                 mm_processor_kwargs = dict(use_fast=True)
+
+            vllm_compilation_config = build_compilation_config_patch(tensor_parallel_size)
+            user_compilation_config = extra_infer_engine_config.pop("compilation_config", None)
+            if user_compilation_config is not None:
+                vllm_compilation_config.update(user_compilation_config)
+
+            if enable_return_routed_experts:
+                # EngineCore is spawned from this Ray actor, so a parent-only
+                # monkey patch is not inherited. When explicitly enabled,
+                # replace its pickle target with an importable wrapper that
+                # patches the spawned process.
+                from gpatch_v4.generation_backend.vllm_routed_experts_runtime_patch import (
+                    apply_vllm_routed_experts_engine_core_patch,
+                    is_vllm_r3_engine_core_patch_enabled,
+                )
+
+                if is_vllm_r3_engine_core_patch_enabled():
+                    apply_vllm_routed_experts_engine_core_patch()
+
+            # raw_logprobs ≡ SGLang SGLANG_RETURN_ORIGINAL_LOGPROB=1 (pre-temperature).
+            logprobs_mode = extra_infer_engine_config.pop(
+                "logprobs_mode",
+                "raw_logprobs" if return_original_logprob else "processed_logprobs",
+            )
+
             engine_args = AsyncEngineArgs(
                 model=model_path,
                 dtype=dtype,
+                seed=seed,
+                compilation_config=vllm_compilation_config,
                 distributed_executor_backend="mp" if use_mp else "ray",
                 tensor_parallel_size=tensor_parallel_size,
                 pipeline_parallel_size=pipeline_parallel_size,
@@ -428,6 +583,7 @@ class InferEngine:
                 enable_return_routed_experts=enable_return_routed_experts,
                 max_num_seqs=max_running_requests,
                 attention_backend=attention_backend,
+                logprobs_mode=logprobs_mode,
                 weight_transfer_config=(
                     {
                         "backend": "nccl"
@@ -458,20 +614,47 @@ class InferEngine:
             )
             return VllmEngine(infer_engine, model_path, infer_engine_role, placement_type)
         else:
+            expected_return_original_logprob = "1" if return_original_logprob else "0"
+            existing_return_original_logprob = os.environ.get(
+                "SGLANG_RETURN_ORIGINAL_LOGPROB", expected_return_original_logprob
+            )
+            assert existing_return_original_logprob == expected_return_original_logprob, (
+                f"SGLANG_RETURN_ORIGINAL_LOGPROB={existing_return_original_logprob!r} "
+                f"conflicts with return_original_logprob={return_original_logprob} "
+                f"(expected {expected_return_original_logprob!r})"
+            )
+            os.environ["SGLANG_RETURN_ORIGINAL_LOGPROB"] = expected_return_original_logprob
             if sgl_enable_spec_v2:
                 os.environ["SGLANG_ENABLE_SPEC_V2"] = "1"
+
+            if placement_type != "disaggregated" and not enforce_eager:
+                memory_saver_cuda_graph = os.environ.get("SGLANG_MEMORY_SAVER_CUDA_GRAPH")
+                assert (
+                    memory_saver_cuda_graph is None or
+                    memory_saver_cuda_graph.lower() in ("0", "false", "1", "true")
+                ), (
+                    "SGLANG_MEMORY_SAVER_CUDA_GRAPH must be a boolean value, got "
+                    f"{memory_saver_cuda_graph!r}"
+                )
+                if memory_saver_cuda_graph is None:
+                    os.environ["SGLANG_MEMORY_SAVER_CUDA_GRAPH"] = "1"
+
+            preprocess_before_build_sgl_engine()
 
             import sglang as sgl
 
             assert version.parse(sgl.__version__
                                 ) >= version.parse('0.5.3'), f"{sgl.__version__=} must be >= 0.5.3"
-            assert enable_weights_cpu_backup, "enable_weights_cpu_backup must be True in sglang"
+            # assert enable_weights_cpu_backup, "enable_weights_cpu_backup must be True in sglang"
             if sgl.__version__ in ['0.5.4.post3', '0.5.7']:
                 patch_import_processors()
 
             import sglang.srt.entrypoints.engine
 
             from gpatch_v4.generation_backend.sglang_engine import SglangEngine
+            from gpatch_v4.generation_backend.sglang_engine import (
+                cuda_graph_max_bs_args as get_cuda_graph_max_bs_args,
+            )
 
             # Must be called AFTER import sglang, in case sglang's module-level
             # logging setup clears existing handlers.
@@ -488,7 +671,7 @@ class InferEngine:
             assert dist_init_addr is not None
             assert pipeline_parallel_size == 1
             assert expert_parallel_size <= tensor_parallel_size
-            extra_args = {}
+            extra_args = dict()
             extra_args["watchdog_timeout"] = 600
             extra_args["crash_dump_folder"] = sgl_crash_dump_folder
             if sgl_chunked_prefill_size is not None:
@@ -513,7 +696,12 @@ class InferEngine:
                 ), "enable_return_routed_experts is only supported by 0.5.7 and later version"
                 extra_args["enable_return_routed_experts"] = True
                 # router is not captured for trt-llm backend
-                extra_args["moe_runner_backend"] = "cutlass"
+                if version.parse(sgl.__version__) >= version.parse('0.5.19') and model_arch == MODEL_ARCH.DEEPSEEK_V4:
+                    # cutlass backend has some impl errors for dsv4, use deep_gemm + deepep instead
+                    extra_args["moe_runner_backend"] = "deep_gemm"
+                    extra_args["moe_a2a_backend"] = "deepep"
+                else:
+                    extra_args["moe_runner_backend"] = "cutlass"
 
             nnodes = int(math.ceil(tensor_parallel_size / num_gpus_per_node))
             node_rank = tp_rank // num_gpus_per_node
@@ -528,7 +716,6 @@ class InferEngine:
                 assert version.parse(sgl.__version__) >= version.parse(
                     '0.5.4'
                 ), f"mlp weights update is not supported before sglang 0.5.4, now is {sgl.__version__}"
-                # mtp is suitable for EAGLE
                 # TODO(hessianliu): pass spec config in
                 extra_args.update(
                     {
@@ -543,7 +730,29 @@ class InferEngine:
             extra_args.update(extra_infer_engine_config)
             log(f"init infer engine with extra_args: {extra_args=}", rank=0)
 
-            server_args = sgl.ServerArgs(
+            # SGLang 的 torch_memory_saver 与 expandable_segments 不兼容，
+            # 需要在 SGLang 子进程继承环境变量前清理掉。
+            cuda_alloc_conf = os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "")
+            if "expandable_segments" in cuda_alloc_conf:
+                parts = [p for p in cuda_alloc_conf.split(",") if "expandable_segments" not in p]
+                if parts:
+                    os.environ["PYTORCH_CUDA_ALLOC_CONF"] = ",".join(parts)
+                else:
+                    os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)
+
+            # 新 SGLang 默认 prefill CUDA graph backend=breakable，和
+            # enable_memory_saver=True 不兼容；关掉 prefill graph，decode graph 保留。
+            if dataclasses.is_dataclass(sgl.ServerArgs):
+                server_arg_names = {f.name for f in dataclasses.fields(sgl.ServerArgs)}
+            else:
+                server_arg_names = set(sgl.ServerArgs.__annotations__)
+
+            if "disable_prefill_cuda_graph" in server_arg_names:
+                extra_args["disable_prefill_cuda_graph"] = extra_args.get(
+                    "disable_prefill_cuda_graph", True
+                )
+
+            sgl_server_args = dict(
                 model_path=model_path,
                 tp_size=tensor_parallel_size,
                 ep_size=expert_parallel_size,
@@ -551,13 +760,14 @@ class InferEngine:
                 nnodes=nnodes,
                 node_rank=node_rank,
                 base_gpu_id=base_gpu_id,
+                random_seed=seed,
                 mem_fraction_static=gpu_memory_utilization,
                 trust_remote_code=True,
                 enable_memory_saver=True,
                 enable_weights_cpu_backup=enable_weights_cpu_backup,
                 skip_tokenizer_init=True,
                 max_running_requests=max_running_requests,
-                cuda_graph_max_bs=max_running_requests,
+                **(get_cuda_graph_max_bs_args(max_running_requests)),
                 disable_cuda_graph=enforce_eager,
                 load_format=load_format,
                 log_level=log_level,
@@ -567,6 +777,15 @@ class InferEngine:
                 enable_deterministic_inference=apply_deterministic_mode,
                 **extra_args,
             )
+            if model_override_args:
+                sgl_server_args["json_model_override_args"] = json.dumps(model_override_args)
+            if model_arch == MODEL_ARCH.QWEN4_EXP and "custom_weight_loader" in server_arg_names:
+                from gpatch_v4.generation_backend.sglang_model_specific.sglang_weight_update_qwen4_exp import (  # noqa: E501
+                    install_packed_weight_loader,
+                )
+
+                install_packed_weight_loader(sgl_server_args)
+            server_args = sgl.ServerArgs(**sgl_server_args)
             if engine_idx == 0:
                 log(
                     f"init infer engine {server_args} with {extra_args=} "
@@ -576,6 +795,10 @@ class InferEngine:
                 engine_context = redirect_stdio_fds_to_file(infer_engine_log_file)
             else:
                 engine_context = nullcontext()
+
+            # temp comment
+            # _ensure_sglang_log_config()
+
             with engine_context:
                 infer_engine = sgl.Engine(server_args=server_args)
 

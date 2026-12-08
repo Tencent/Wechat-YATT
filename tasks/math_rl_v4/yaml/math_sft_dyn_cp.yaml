@@ -12,12 +12,13 @@ training:
   comput_attn_mask: False
   sort_batched: False
   auto_load_from_save_ckpt: True
+  attention_backend: flash
 
 policy:
   dist_config:
     tensor_model_parallel_size: 1
     pipeline_model_parallel_size: 1
-    context_parallel_size: 2
+    context_parallel_size: 1
     dynamic_context_parallel: True
     max_seqlen_per_dp_cp_rank: 2048 #不能太小，至少 ≥ max_seq_len / (cp_size_max × dp_size)"
     min_dynamic_context_parallel_size: 1

@@ -18,6 +18,7 @@ from megatron.core import mpu
 from gpatch_v4.actor.finetune_actor import FinetuneActor
 from gpatch_v4.actor.mixin import ProfileMixin, TestActorMixin
 from gpatch_v4.client import SamplerClient, TeacherClient
+from gpatch_v4.core.mappings import all_gather_from_context_parallel_region
 from gpatch_v4.core.parallel_state import (
     cpu_barrier,
     init_pg,
@@ -27,7 +28,9 @@ from gpatch_v4.core.parallel_state import (
 )
 from gpatch_v4.rollout_generator import RolloutGeneratorFactory
 from gpatch_v4.training_backend import TrainingEngineFactory
+from gpatch_v4.transfer import get_tq_connector, init_tq_connector
 from gpatch_v4.utils import (
+    TimerSingleton,
     TrainReporterSingleton,
     display_rollout_generation,
     expand_rollout_batches,
@@ -48,6 +51,8 @@ class OffloadStudentEngineManager:
     def __enter__(self):
         self.model_engine.offload_optimizer()
         self.model_engine.offload_model()
+        if self.model_engine.config.training.enable_teacher_kl_loss:
+            self.model_engine.offload_teacher_output_weight()
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
@@ -61,6 +66,8 @@ class OnloadStudentEngineManager:
     def __enter__(self):
         self.model_engine.onload_model()
         self.model_engine.onload_optimizer()
+        if self.model_engine.config.training.enable_teacher_kl_loss:
+            self.model_engine.onload_teacher_output_weight()
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
@@ -71,10 +78,19 @@ class OffPolicyDistillStudentActor(FinetuneActor, TestActorMixin, ProfileMixin):
     async def init(self, config):
         await super().init(config)
 
+        if self.config.tq.enable:
+            init_tq_connector(self.config.tq)
+
         if self.config.training.enable_teacher_kl_loss and not self.config.training.setup_teacher_in_independent_topo:
             assert self.config.training.prefetch_num_gb == 1, "to speed up prefetch_num_gb must be 1 when setup_teacher_in_same_topo"
             extra_args = {"policy_config": config.teacher, "tokenizer": self.teacher_tokenizer}
             self.teacher_engine = TrainingEngineFactory.get_training_engine(config, **extra_args)
+
+    @override
+    async def setup_model_and_optimizer(self):
+        await super().setup_model_and_optimizer()
+        if self.config.training.enable_teacher_kl_loss:
+            self.model_engine.setup_teacher_output_weight()
 
     @override
     def validated_config(self):
@@ -100,7 +116,11 @@ class OffPolicyDistillStudentActor(FinetuneActor, TestActorMixin, ProfileMixin):
             await self.sampler_client.maybe_init_distributed_weight_group_for_disagg()
         if self.config.training.enable_teacher_kl_loss:
             if self.config.training.setup_teacher_in_independent_topo:
-                self.teacher_client = TeacherClient(self.config)
+                self.teacher_client = TeacherClient(
+                    self.config,
+                    teacher_name=None,
+                    teacher_config=self.config.teacher,
+                )
             else:
                 self.teacher_engine.setup_model_and_get_optimizer()
                 self.teacher_engine.offload_model()
@@ -132,14 +152,35 @@ class OffPolicyDistillStudentActor(FinetuneActor, TestActorMixin, ProfileMixin):
         metrics = {}
         return rollout_batches, metrics
 
-    def compute_teacher_logits_in_same_process(
+    def compute_teacher_hidden_states_in_same_process(
         self, rollout_batches_list: List[List[Dict[str, torch.Tensor]]]
     ):
         self.teacher_engine.onload_model()
-        for rollout_batches in rollout_batches_list:
-            _, teacher_logits = self.teacher_engine.compute_logits(rollout_batches)
-            for rollout_batch, b_teacher_logits in zip(rollout_batches, teacher_logits):
-                rollout_batch["teacher_logits"] = b_teacher_logits
+        use_dyn_cp = bool(self.config.teacher.dist_config.dynamic_context_parallel)
+        if use_dyn_cp:
+            flat = []
+            counts = []
+            for rollout_batches in rollout_batches_list:
+                counts.append(len(rollout_batches))
+                flat.extend(rollout_batches)
+            _, teacher_outputs = self.teacher_engine.compute_hidden_states_dynamic_cp(flat)
+            idx = 0
+            for rollout_batches, n in zip(rollout_batches_list, counts, strict=True):
+                for sample, teacher_output in zip(
+                    rollout_batches, teacher_outputs[idx:idx + n], strict=True
+                ):
+                    sample["teacher_hidden_states"] = teacher_output
+                idx += n
+        else:
+            for rollout_batches in rollout_batches_list:
+                _, teacher_outputs = self.teacher_engine.compute_hidden_states(rollout_batches)
+                if (mpu.is_pipeline_last_stage() and mpu.get_context_parallel_world_size() > 1):
+                    teacher_outputs = [
+                        all_gather_from_context_parallel_region(teacher_output, gather_dim=0)
+                        for teacher_output in teacher_outputs
+                    ]
+                for rollout_batch, teacher_output in zip(rollout_batches, teacher_outputs):
+                    rollout_batch["teacher_hidden_states"] = teacher_output
         self.teacher_engine.offload_model()
         return rollout_batches_list
 
@@ -147,8 +188,8 @@ class OffPolicyDistillStudentActor(FinetuneActor, TestActorMixin, ProfileMixin):
         self,
         epoch_i,
         train_step_i,
-        batched_data: List[Dict[str, torch.Tensor]],
-        avg_rollout_time=None,
+        batched_data: List[Dict[str, Any]],
+        extra_time_metrics=None,
     ):
         begint_time = sync_cuda_and_get_time()
         training_config = self.config.training
@@ -156,8 +197,11 @@ class OffPolicyDistillStudentActor(FinetuneActor, TestActorMixin, ProfileMixin):
         metric = self.model_engine.finetune_step(batched_data, num_microbatches, train_step_i)
         end_time = sync_cuda_and_get_time()
         metric["time_perf/train_step"] = end_time - begint_time
-        if avg_rollout_time is not None:
-            metric["time_perf/avg_rollout_time"] = avg_rollout_time
+        if extra_time_metrics:
+            metric.update(extra_time_metrics)
+        if "time_perf/train_step_total" not in metric:
+            metric["time_perf/train_step_total"] = 0.0
+        metric["time_perf/train_step_total"] += metric["time_perf/train_step"]
         if is_last_rank():
             log_prefix = f"training train_step {train_step_i}/{training_config.total_training_step} epoch {epoch_i}"
             TrainReporterSingleton.log_and_report(metric, train_step_i, log_prefix=log_prefix)
@@ -194,21 +238,20 @@ class OffPolicyDistillStudentActor(FinetuneActor, TestActorMixin, ProfileMixin):
             ) // training_config.prefetch_num_gb
             for prefetch_i in range(prefetch_times):
                 self.last_progress_time = time.time()
+                prefetch_t0 = sync_cuda_and_get_time()
 
                 cpu_barrier()
                 _prefetch_num_gb = min(
                     training_config.prefetch_num_gb,
                     last_steps - prefetch_i * training_config.prefetch_num_gb
                 )
+                rollout_step = train_step
                 with OffloadStudentEngineManager(self.model_engine):
-                    rollout_begin_time = sync_cuda_and_get_time()
                     rollout_batches, metrics = await self.rollout(
                         epoch, train_step,
                         _prefetch_num_gb * training_config.gradient_accumulation_steps
                     )
                     cpu_barrier()
-                    rollout_end_time = sync_cuda_and_get_time()
-                    rollout_times = rollout_end_time - rollout_begin_time
 
                 expanded_rbs = expand_rollout_batches(rollout_batches)
                 total_samples = training_config.train_gbs * _prefetch_num_gb
@@ -234,16 +277,32 @@ class OffPolicyDistillStudentActor(FinetuneActor, TestActorMixin, ProfileMixin):
                 cpu_barrier()
 
                 rollout_batches_list = get_k_split_list(sorted_rbs, _prefetch_num_gb)
-                if self.config.training.enable_teacher_kl_loss and not self.config.training.setup_teacher_in_independent_topo:
-                    rollout_begin_time = sync_cuda_and_get_time()
-                    rollout_batches_list = self.compute_teacher_logits_in_same_process(
+                timers = TimerSingleton.get_timer()
+                if (
+                    self.config.training.enable_teacher_kl_loss and
+                    not self.config.training.setup_teacher_in_independent_topo
+                ):
+                    timers("teacher_infer", log_level=0).start(barrier=True)
+                    rollout_batches_list = self.compute_teacher_hidden_states_in_same_process(
                         rollout_batches_list
                     )
-                    rollout_end_time = sync_cuda_and_get_time()
-                    rollout_times += (rollout_end_time - rollout_begin_time)
+                    timers("teacher_infer").stop()
+
+                rollout_times = timers("rollout", log_level=0).elapsed(reset=True)
+                teacher_infer_times = timers("teacher_infer", log_level=0).elapsed(reset=True)
 
                 log(f"training begin", rank=0)
                 with OnloadStudentEngineManager(self.model_engine):
+                    n_gb = max(int(_prefetch_num_gb), 1)
+                    train_prep = sync_cuda_and_get_time() - prefetch_t0
+                    avg_train_prep = train_prep / n_gb
+                    extra_time_metrics = {
+                        "time_perf/avg_rollout_time": rollout_times / n_gb,
+                        "time_perf/avg_teacher_infer_time": teacher_infer_times / n_gb,
+                        "time_perf/train_prep": train_prep,
+                        "time_perf/avg_train_prep": avg_train_prep,
+                        "time_perf/train_step_total": avg_train_prep,
+                    }
                     for batch in rollout_batches_list:
                         if train_step == training_config.exit_step:
                             exit_flag = True
@@ -254,7 +313,7 @@ class OffPolicyDistillStudentActor(FinetuneActor, TestActorMixin, ProfileMixin):
                             epoch,
                             train_step,
                             batch,
-                            avg_rollout_time=rollout_times / _prefetch_num_gb
+                            extra_time_metrics=extra_time_metrics,
                         )
                         if self.config.debug.trainer_return_ppo_step_metrics:
                             ret_metrics.append(metric)
@@ -262,8 +321,18 @@ class OffPolicyDistillStudentActor(FinetuneActor, TestActorMixin, ProfileMixin):
 
                         train_step += 1
                         steps_in_curr_epoch += 1
-                        if train_step % training_config.save_interval == 0:
+                        if (
+                            train_step % training_config.save_interval == 0 and
+                            not self.config.debug.disable_save_checkpoint
+                        ):
                             self.model_engine.save_checkpoint(train_step)
+                    cpu_barrier()
+
+                if self.config.tq.enable:
+                    cpu_barrier()
+                    if (is_mp_and_cp_head() and mpu.get_data_parallel_rank() == 0):
+                        connector = get_tq_connector()
+                        await connector.async_clear_step(rollout_step)
                     cpu_barrier()
 
                 if exit_flag:
@@ -275,7 +344,10 @@ class OffPolicyDistillStudentActor(FinetuneActor, TestActorMixin, ProfileMixin):
         self.train_step_finished = True
 
         cpu_barrier()
-        if train_step % training_config.save_interval != 0:
+        if (
+            train_step % training_config.save_interval != 0 and
+            not self.config.debug.disable_save_checkpoint
+        ):
             self.model_engine.save_checkpoint(train_step)
 
         if is_last_rank():

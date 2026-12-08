@@ -18,18 +18,65 @@ import re
 import shutil
 from collections import defaultdict
 from copy import deepcopy
+from importlib.metadata import version as pkg_version
+from itertools import groupby
 from typing import Literal, Optional
 
 import safetensors
-import safetensors.torch as st_torch
 import torch
 import torch.nn as nn
+from packaging.version import Version
+from safetensors import safe_open
 from torch import distributed as dist
 from torch.distributed.tensor import DTensor, Shard
 
+from gpatch_v4.models.expert_gather import gather_ep_partition
 from gpatch_v4.utils import log_debug
+from gpatch_v4.utils.safetensor_io import save_file
 
-from .fp_quantize import quant_fp4_e2m1_scale_e8m0_packed, quant_fp8_e4m3_scale_e8m0
+from .fp8_tensor import Fp8TensorAg
+from .weight_export import _classify_for_save  # re-export for tests
+from .weight_export import _model_key_to_disk_key  # re-export for tests
+from .weight_export import iter_disk_checkpoint_tensors, resolve_dsv4_export_dtypes
+
+# ---------------------------------------------------------------------------
+# Checkpoint key ordering
+# ---------------------------------------------------------------------------
+
+_ROUTED_EXPERT_DISK_KEY_RE = re.compile(
+    r"^(?:(layers)\.(\d+)|(mtp)\.(\d+))\.ffn\.experts\.(\d+)\."
+    r"(w[123])\.(weight|scale)$"
+)
+_EXPERT_WEIGHT_PART_ORDER = {"w1": 0, "w2": 1, "w3": 2}
+_EXPERT_TENSOR_KIND_ORDER = {"weight": 0, "scale": 1}
+
+
+def _restore_mtp_output_norm_target(
+    disk_key: str,
+    logical_disk_key: str,
+    renamed_key: str,
+    source_pattern: Optional[str],
+) -> tuple[str, Optional[str]]:
+    """Keep the MTP output norm out of the generic attention-norm rename."""
+    if re.fullmatch(r"mtp\.\d+\.norm\.weight", disk_key):
+        return logical_disk_key, None
+    return renamed_key, source_pattern
+
+
+def routed_expert_disk_key_order(disk_key: str) -> tuple[int, int, int, int, int]:
+    """
+    Return a numeric ordering key for routed MoE checkpoint entries.
+    """
+    match = _ROUTED_EXPERT_DISK_KEY_RE.match(disk_key)
+    if match is None:
+        raise ValueError(f"not a routed-expert disk key: {disk_key}")
+    namespace = 0 if match.group(1) == "layers" else 1
+    layer = int(match.group(2) or match.group(4))
+    expert = int(match.group(5))
+    weight_part = _EXPERT_WEIGHT_PART_ORDER[match.group(6)]
+    tensor_kind = _EXPERT_TENSOR_KIND_ORDER[match.group(7)]
+    return namespace, layer, expert, weight_part, tensor_kind
+
 
 # ---------------------------------------------------------------------------
 # Meta-buffer materialization (RoPE only; other persistent buffers come from ckpt)
@@ -105,6 +152,39 @@ _ROPE_INIT_FUNCTIONS = None  # populated by _lazy_init_rope_table on first need
 # Checkpoint loader: per-rank streaming dequant via HF's conversion machinery
 # ---------------------------------------------------------------------------
 
+# Strict patterns for the ``attn.wo_a`` weight/scale keys (base layers + MTP).
+_WO_A_WEIGHT_RE = re.compile(r"^(?:layers\.\d+|mtp\.\d+)\.attn\.wo_a\.weight$")
+_WO_A_SCALE_RE = re.compile(r"^(?:layers\.\d+|mtp\.\d+)\.attn\.wo_a\.scale$")
+# safetensors on-disk dtype strings that count as FP8 (i.e. genuinely quantized).
+_FP8_DISK_DTYPES = ("F8_E4M3", "F8_E4M3FN", "F8_E5M2")
+
+
+def is_wo_a_bf16_on_disk(
+    hf_path: str,
+    weight_map: dict[str, str],
+) -> tuple[bool, Optional[str]]:
+    """Classify a DSV4 ckpt by the on-disk dtype of a sentinel ``attn.wo_a.weight``.
+
+    Official DSV4-Flash stores ``attn.wo_a`` as FP8 (e4m3) with a real per-block
+    ``.scale``. The SGLang fp4->fp8 dequantized mirror stores ``wo_a`` as bf16
+    with NO scale tensor, yet ``model.safetensors.index.json`` still lists a
+    phantom ``*.attn.wo_a.scale`` entry. Blindly trusting the index makes the
+    lazy reader raise ``SafetensorError`` at materialize time (the tensor is not
+    physically in the shard). Reading one sentinel weight's dtype lets the caller
+    strictly skip those phantom scales for the dequantized variant only; official
+    ckpts (``wo_a`` is fp8) return ``False`` and load the scale as usual.
+
+    Returns ``(is_sgl_ckpt_fmt, wo_a_dtype)``. ``wo_a_dtype`` is ``None`` when the
+    index has no ``wo_a.weight`` key (nothing to classify).
+    """
+    wo_a_weight_keys = sorted(k for k in weight_map if _WO_A_WEIGHT_RE.match(k))
+    if not wo_a_weight_keys:
+        return False, None
+    sentinel = wo_a_weight_keys[0]
+    with safe_open(os.path.join(hf_path, weight_map[sentinel]), framework="pt") as f:
+        wo_a_dtype = f.get_slice(sentinel).get_dtype()  # 'BF16' / 'F8_E4M3'
+    return wo_a_dtype not in _FP8_DISK_DTYPES, wo_a_dtype
+
 
 def _load_checkpoint_hp(
     self: nn.Module,
@@ -166,6 +246,7 @@ def _load_checkpoint_hp(
 
     import time as _time
     _t0 = _time.time()
+    torch.cuda.reset_peak_memory_stats()
 
     # Late imports: keep this module importable when transformers is absent
     # for the rest of the EP / FSDP helpers.
@@ -204,20 +285,33 @@ def _load_checkpoint_hp(
     # form. Without these the rewritten key would no longer match the model's
     # current ``state_dict()`` (which now exposes ``_sink_holder.weight`` /
     # ``_position_bias_holder.weight`` instead).
-    renamings.extend([
-        WeightRenaming(
-            source_patterns=r"^(.*\.)?self_attn\.sinks$",
-            target_patterns=r"\1self_attn._sink_holder.weight",
-        ),
-        WeightRenaming(
-            source_patterns=r"^(.*\.)?self_attn\.compressor\.indexer\.position_bias$",
-            target_patterns=r"\1self_attn.compressor.indexer._position_bias_holder.weight",
-        ),
-        WeightRenaming(
-            source_patterns=r"^(.*\.)?self_attn\.compressor\.position_bias$",
-            target_patterns=r"\1self_attn.compressor._position_bias_holder.weight",
-        ),
-    ])
+    renamings.extend(
+        [
+            WeightRenaming(
+                source_patterns=r"^(.*\.)?self_attn\.sinks$",
+                target_patterns=r"\1self_attn._sink_holder.weight",
+            ),
+            WeightRenaming(
+                source_patterns=r"^(.*\.)?self_attn\.compressor\.indexer\.position_bias$",
+                target_patterns=r"\1self_attn.compressor.indexer._position_bias_holder.weight",
+            ),
+            WeightRenaming(
+                source_patterns=r"^(.*\.)?self_attn\.compressor\.position_bias$",
+                target_patterns=r"\1self_attn.compressor._position_bias_holder.weight",
+            ),
+        ]
+    )
+    # Adapt to transformers>=5.10.1 where ``weights_proj.weight`` is moved into ``scorer`` layer.
+    if Version(pkg_version("transformers")) >= Version("5.10.1"):
+        renamings.extend(
+            [
+                WeightRenaming(
+                    source_patterns=
+                    r"^(.*\.)?self_attn\.compressor\.indexer\.scorer\.weights_proj\.weight$",
+                    target_patterns=r"\1self_attn.compressor.indexer.weights_proj.weight",
+                ),
+            ]
+        )
 
     _t1 = _time.time()
     if rank == 0:
@@ -235,14 +329,45 @@ def _load_checkpoint_hp(
     for disk_key, shard_file in weight_map.items():
         by_shard[shard_file].append(disk_key)
 
+    # Keep ordinary keys in their existing shard-local order.
+    regular_entries: list[tuple[str, str]] = []
+    routed_expert_entries: list[tuple[str, str]] = []
+    for shard_file in sorted(by_shard):
+        for disk_key in by_shard[shard_file]:
+            entry = (shard_file, disk_key)
+            if _ROUTED_EXPERT_DISK_KEY_RE.match(disk_key):
+                routed_expert_entries.append(entry)
+            else:
+                regular_entries.append(entry)
+    routed_expert_entries.sort(key=lambda entry: routed_expert_disk_key_order(entry[1]))
+    ordered_entries = regular_entries + routed_expert_entries
+
     # ``fqn_to_mapping[target_fqn] = mapping`` whose ``collected_tensors`` holds
     # lazy readers (each re-opens its shard on call — safetensors mmap is cheap
     # and the OS dedupes shared pages across reads).
     fqn_to_mapping: dict[str, WeightConverter | WeightRenaming] = {}
     skipped_keys: list[str] = []
+    phantom_keys: list[str] = []
     sharded_sd: dict[str, object] = {}
     num_base_layers = int(self.config.num_hidden_layers)
-    num_mtp_layers = int(self.config.num_nextn_predict_layers)
+    num_mtp_layers = len(self.mtp.layers) if self.mtp is not None else 0
+
+    # Classify ckpt variant once (see _is_wo_a_bf16_on_disk). ONLY the SGLang
+    # fp4->fp8 dequantized mirror (wo_a stored bf16, phantom wo_a.scale in index)
+    # triggers the strict wo_a.scale skip in the routing loop below; official
+    # ckpts (wo_a is fp8) are unaffected.
+    is_sgl_ckpt_fmt, _wo_a_dtype = is_wo_a_bf16_on_disk(hf_path, weight_map)
+    # Stash the load-time signal on the config so the save / weight-update path
+    # can decide the wo_a on-disk dtype (bf16 vs fp8) — and fall back for
+    # expert_dtype when config.json omits it — without re-reading the source
+    # ckpt. See resolve_dsv4_export_dtypes.
+    self.config.is_sgl_ckpt_fmt = is_sgl_ckpt_fmt
+    if _wo_a_dtype is not None and rank == 0:
+        print(
+            f"[load_checkpoint_hp] ckpt variant: wo_a dtype={_wo_a_dtype} → "
+            f"{'dequantized (skip phantom wo_a.scale)' if is_sgl_ckpt_fmt else 'official (keep wo_a.scale)'}",
+            flush=True,
+        )
 
     def _make_reader(shard_path: str, disk_key: str):
         def _read() -> torch.Tensor:
@@ -254,83 +379,88 @@ def _load_checkpoint_hp(
     # 3) Single pass: route each raw key into the right converter bucket with a
     # lazy reader. We do NOT keep safe_open contexts open across the loop —
     # each reader re-opens its shard at materialization time.
-    for shard_file in sorted(by_shard):
+    for shard_file, disk_key in ordered_entries:
         shard_path = os.path.join(hf_path, shard_file)
-        for disk_key in by_shard[shard_file]:
-            logical_disk_key = disk_key
-            _is_mtp_key = (num_mtp_layers > 0 and disk_key.startswith("mtp."))
-            if _is_mtp_key:
-                mtp_m = re.match(r"^mtp\.(\d+)\.(.+)$", disk_key)
-                if mtp_m is not None:
-                    mtp_depth = int(mtp_m.group(1))
-                    if mtp_depth < num_mtp_layers:
-                        logical_disk_key = (
-                            f"layers.{num_base_layers + mtp_depth}.{mtp_m.group(2)}"
-                        )
-                        # MTP-only top-level attributes that HF conversion
-                        # mapping doesn't handle (no renaming/converter rule):
-                        # disk "hc_head_fn" → model "hc_head.hc_fn", etc.
-                        # These exist as direct layer attrs on disk but as
-                        # nested submodule attrs in the model (DeepseekV4HyperHead).
-                        logical_disk_key = re.sub(
-                            r"\.hc_head_(fn|base|scale)$",
-                            r".hc_head.hc_\1",
-                            logical_disk_key,
-                        )
-                    else:
-                        _is_mtp_key = False  # out-of-range depth, treat as non-MTP
+        # Dequantized-variant only: strictly skip the phantom wo_a.scale keys
+        if is_sgl_ckpt_fmt and _WO_A_SCALE_RE.match(disk_key):
+            phantom_keys.append(disk_key)
+            continue
+        logical_disk_key = disk_key
+        _is_mtp_key = (num_mtp_layers > 0 and disk_key.startswith("mtp."))
+        if _is_mtp_key:
+            mtp_m = re.match(r"^mtp\.(\d+)\.(.+)$", disk_key)
+            if mtp_m is not None:
+                mtp_depth = int(mtp_m.group(1))
+                if mtp_depth < num_mtp_layers:
+                    logical_disk_key = (f"layers.{num_base_layers + mtp_depth}.{mtp_m.group(2)}")
+                    # MTP-only top-level attributes that HF conversion
+                    # mapping doesn't handle (no renaming/converter rule):
+                    # disk "hc_head_fn" → model "hc_head.hc_fn", etc.
+                    # These exist as direct layer attrs on disk but as
+                    # nested submodule attrs in the model (DeepseekV4HyperHead).
+                    logical_disk_key = re.sub(
+                        r"\.hc_head_(fn|base|scale)$",
+                        r".hc_head.hc_\1",
+                        logical_disk_key,
+                    )
+                else:
+                    _is_mtp_key = False  # out-of-range depth, treat as non-MTP
 
-            # For MTP disk keys, pass prefix=None to skip rename_source_key's
-            # step 3 "meta_sd prefix heuristic" — that logic fails when the
-            # model is truncated (meta_sd has no model.layers.{base+d}.*
-            # entries). We manually add the prefix + do MTP remap below.
-            renamed_key, source_pattern = rename_source_key(
-                logical_disk_key,
-                renamings,
-                converters,
-                None if _is_mtp_key else prefix,
-                None if _is_mtp_key else meta_sd,
-            )
+        # For MTP disk keys, pass prefix=None to skip rename_source_key's
+        # step 3 "meta_sd prefix heuristic" — that logic fails when the
+        # model is truncated (meta_sd has no model.layers.{base+d}.*
+        # entries). We manually add the prefix + do MTP remap below.
+        renamed_key, source_pattern = rename_source_key(
+            logical_disk_key,
+            renamings,
+            converters,
+            None if _is_mtp_key else prefix,
+            None if _is_mtp_key else meta_sd,
+        )
 
-            if _is_mtp_key:
-                # Manual prefix + MTP remap: renamed_key is e.g.
-                # "layers.4.self_attn.kv_proj.weight" (no "model." prefix).
-                # Strip any leading "layers." (the converter may or may not
-                # output it), normalise to "layers.{N}.X", then remap.
-                _mtp_check = renamed_key
-                if _mtp_check.startswith("model."):
-                    _mtp_check = _mtp_check[len("model."):]
-                layer_m = re.match(r"^layers\.(\d+)\.(.+)$", _mtp_check)
-                if layer_m is not None:
-                    layer_idx = int(layer_m.group(1))
-                    if num_base_layers <= layer_idx < (num_base_layers + num_mtp_layers):
-                        renamed_key = (
-                            f"mtp.layers.{layer_idx - num_base_layers}.{layer_m.group(2)}"
-                        )
-
-            if renamed_key not in meta_sd:
-                skipped_keys.append(disk_key)
-                continue
-
-            if source_pattern is not None:
-                # Clone the converter per target so collected_tensors stays scoped.
-                mapping = fqn_to_mapping.setdefault(
-                    renamed_key,
-                    deepcopy(pattern_to_converter[source_pattern]),
-                )
-            else:
-                mapping = fqn_to_mapping.setdefault(
-                    renamed_key,
-                    WeightRenaming(logical_disk_key, renamed_key),
-                )
-                source_pattern = logical_disk_key
-
-            mapping.add_tensor(
-                renamed_key,
+        if _is_mtp_key:
+            renamed_key, source_pattern = _restore_mtp_output_norm_target(
                 disk_key,
+                logical_disk_key,
+                renamed_key,
                 source_pattern,
-                _make_reader(shard_path, disk_key),
             )
+            # Manual prefix + MTP remap: renamed_key is e.g.
+            # "layers.4.self_attn.kv_proj.weight" (no "model." prefix).
+            # Strip any leading "layers." (the converter may or may not
+            # output it), normalise to "layers.{N}.X", then remap.
+            _mtp_check = renamed_key
+            if _mtp_check.startswith("model."):
+                _mtp_check = _mtp_check[len("model."):]
+            layer_m = re.match(r"^layers\.(\d+)\.(.+)$", _mtp_check)
+            if layer_m is not None:
+                layer_idx = int(layer_m.group(1))
+                if num_base_layers <= layer_idx < (num_base_layers + num_mtp_layers):
+                    renamed_key = (f"mtp.layers.{layer_idx - num_base_layers}.{layer_m.group(2)}")
+
+        if renamed_key not in meta_sd:
+            skipped_keys.append(disk_key)
+            continue
+
+        if source_pattern is not None:
+            # Clone the converter per target so collected_tensors stays scoped.
+            mapping = fqn_to_mapping.setdefault(
+                renamed_key,
+                deepcopy(pattern_to_converter[source_pattern]),
+            )
+        else:
+            mapping = fqn_to_mapping.setdefault(
+                renamed_key,
+                WeightRenaming(logical_disk_key, renamed_key),
+            )
+            source_pattern = logical_disk_key
+
+        mapping.add_tensor(
+            renamed_key,
+            disk_key,
+            source_pattern,
+            _make_reader(shard_path, disk_key),
+        )
     '''
     [load_checkpoint_hp] phase 1 (build pipeline): 0.02s
     [load_checkpoint_hp] phase 2-3 (discover shards + route keys): 5.00s (69187 raw keys → 29 targets, 67616 skipped)
@@ -348,9 +478,17 @@ def _load_checkpoint_hp(
             f"{len(skipped_keys)} skipped)",
             flush=True,
         )
+        if phantom_keys:
+            print(
+                f"[load_checkpoint_hp] dropped {len(phantom_keys)} phantom "
+                f"wo_a.scale index entries (dequantized ckpt): "
+                f"{', '.join(sorted(phantom_keys))}",
+                flush=True,
+            )
 
-    # --- MTP routing audit (phase 2-3) -----------------------------------
-    # When ``num_mtp_layers > 0`` the model has an active MTP submodule
+    # --- mtp.* namespace routing audit (phase 2-3) ------------------------
+    # When ``num_mtp_layers > 0`` the model has an active auxiliary submodule
+    # stored under ``mtp.*`` (classic MTP or DSpark)
     # (see DeepseekV4ForCausalLM.__init__: it clears
     # ``_keys_to_ignore_on_load_unexpected`` so mtp.* keys are NOT silently
     # dropped). We must guarantee:
@@ -371,18 +509,33 @@ def _load_checkpoint_hp(
         ]
         routed_mtp_targets = [t for t in fqn_to_mapping if t.startswith("mtp.layers.")]
         assert not skipped_mtp, (
-            f"MTP enabled (num_mtp_layers={num_mtp_layers}) but {len(skipped_mtp)} "
+            f"mtp.* namespace active (num_layers={num_mtp_layers}) but {len(skipped_mtp)} "
             f"in-range mtp.* disk keys were not routed to a model FQN — remap is "
             f"broken. First few: {sorted(skipped_mtp)[:8]}"
         )
         assert routed_mtp_targets, (
-            f"MTP enabled (num_mtp_layers={num_mtp_layers}) but 0 target FQNs under "
+            f"mtp.* namespace active (num_layers={num_mtp_layers}) but 0 target FQNs under "
             f"mtp.layers.* were created from {len(disk_mtp_keys)} disk mtp.* keys — "
             f"remap is broken."
         )
+        if self.dspark_enabled:
+            last = num_mtp_layers - 1
+            required_dspark_targets = {
+                "mtp.layers.0.main_proj.weight",
+                "mtp.layers.0.main_norm.weight",
+                f"mtp.layers.{last}.norm.weight",
+                f"mtp.layers.{last}.markov_head.markov_w1.weight",
+                f"mtp.layers.{last}.markov_head.markov_w2.weight",
+                f"mtp.layers.{last}.confidence_head.proj.weight",
+            }
+            missing_dspark_targets = required_dspark_targets.difference(fqn_to_mapping)
+            assert not missing_dspark_targets, (
+                "DSpark checkpoint is missing required routed parameters: "
+                f"{sorted(missing_dspark_targets)}"
+            )
         if rank == 0:
             print(
-                f"[load_checkpoint_hp] MTP routing: {len(disk_mtp_keys)} disk mtp.* keys "
+                f"[load_checkpoint_hp] mtp.* routing: {len(disk_mtp_keys)} disk keys "
                 f"→ {len(routed_mtp_targets)} mtp.layers.* targets "
                 f"(num_mtp_layers={num_mtp_layers})",
                 flush=True,
@@ -571,7 +724,9 @@ def _load_checkpoint_hp(
             # routes through PyTorch's own chunking, so it matches FSDP2 exactly.
             target_global_shape = tuple(target.shape)
             target_global_stride = target.stride()
-            target_local_shape = tuple(target.to_local().shape)
+            target_local = target.to_local()
+            target_local_shape = tuple(target_local.shape)
+            target_local_is_fp8 = isinstance(target_local, Fp8TensorAg)
             target_placements = target.placements
             target_device_mesh = target.device_mesh
 
@@ -612,20 +767,28 @@ def _load_checkpoint_hp(
             # them from the uneven per-rank sizes.
             if local_dst.dtype != dtype:
                 local_dst = local_dst.to(dtype)
+            local_for_dtensor = Fp8TensorAg(local_dst) if target_local_is_fp8 else local_dst
             sharded = DTensor.from_local(
-                local_dst,
+                local_for_dtensor,
                 target_device_mesh,
                 target_placements,
                 shape=torch.Size(target_global_shape),
                 stride=target_global_stride,
             )
 
-            new_local_shape = tuple(sharded.to_local().shape)
+            new_local = sharded.to_local()
+            new_local_shape = tuple(new_local.shape)
             assert new_local_shape == target_local_shape, (
                 f"load layout drift on {tfqn}: local shape "
                 f"{new_local_shape} != target {target_local_shape} "
                 f"(rank={rank}, global={target_global_shape})"
             )
+            assert isinstance(new_local, Fp8TensorAg) == target_local_is_fp8, (
+                f"load wrapper drift on {tfqn}: local type {type(new_local)} "
+                f"!= target type {type(target_local)}"
+            )
+            if target_local_is_fp8:
+                assert new_local._tensor.dtype == torch.float32, (tfqn, new_local._tensor.dtype)
             assert tuple(sharded.shape) == target_global_shape, (
                 f"load layout drift on {tfqn}: global shape "
                 f"{tuple(sharded.shape)} != {target_global_shape}"
@@ -639,7 +802,7 @@ def _load_checkpoint_hp(
             )
 
             sharded_sd[tfqn] = nn.Parameter(sharded, requires_grad=target.requires_grad)
-            del local_dst, local_dst_flat, src_cpu_flat
+            del local_dst, local_dst_flat, local_for_dtensor, src_cpu_flat
 
         _tw2 = _time.time()
         _t_allreduce_total += _tw2 - _tw1
@@ -651,7 +814,8 @@ def _load_checkpoint_hp(
                 f"[load_checkpoint_hp]   wave {wave_idx + 1}/{len(waves)} {len(wave)} params "
                 f"({n_owned_rank0} owned by rank0, max param {(max_n_w * FP32_BYTES) >> 20} MiB "
                 f"in {max_chunks} chunk(s), {payload_bytes >> 20} MiB total payload): "
-                f"convert={_tw1 - _tw0:.2f}s allreduce+distribute={_tw2 - _tw1:.2f}s",
+                f"convert={_tw1 - _tw0:.2f}s allreduce+distribute={_tw2 - _tw1:.2f}s "
+                f"gpu_peak={torch.cuda.max_memory_allocated() / 1024**3:.2f} GiB",
                 flush=True,
             )
 
@@ -667,10 +831,12 @@ def _load_checkpoint_hp(
 
     _t3 = _time.time()
     if rank == 0:
+        _peak4 = torch.cuda.max_memory_allocated() / 1024**3
         print(
             f"[load_checkpoint_hp] phase 4 (parallel convert + all_reduce + EP slice + distribute): "
             f"{_t3 - _t2:.2f}s ({len(fqn_to_mapping)} tensors materialized; "
-            f"convert={_t_convert_total:.2f}s, all_reduce={_t_allreduce_total:.2f}s)",
+            f"convert={_t_convert_total:.2f}s, all_reduce={_t_allreduce_total:.2f}s, "
+            f"gpu_peak={_peak4:.2f} GiB)",
             flush=True,
         )
 
@@ -725,11 +891,13 @@ def _load_checkpoint_hp(
 
     _t5 = _time.time()
     if rank == 0:
+        _peak_total = torch.cuda.max_memory_allocated() / 1024**3
         print(
             f"[load_checkpoint_hp] phase 6 (materialize buffers): {_t5 - _t4:.2f}s\n"
-            f"[load_checkpoint_hp] TOTAL: {_t5 - _t0:.2f}s",
+            f"[load_checkpoint_hp] TOTAL: {_t5 - _t0:.2f}s, gpu_peak={_peak_total:.2f} GiB",
             flush=True,
         )
+    torch.cuda.reset_peak_memory_stats()
 
 
 def _discover_safetensor_shards(hf_path: str, ) -> tuple[dict[str, str], list[str]]:
@@ -760,368 +928,34 @@ def _discover_safetensor_shards(hf_path: str, ) -> tuple[dict[str, str], list[st
     )
 
 
+def infer_dspark_num_layers(hf_path: str) -> int:
+    """Infer DSpark stages from its contiguous ``mtp.{depth}.*`` disk namespace.
+
+    Parameters
+    ----------
+    hf_path : str
+        HF directory containing a safetensors index or a single shard.
+
+    Returns
+    -------
+    int
+        Number of depths after validating that numbering starts at zero.
+    """
+    weight_map, _ = _discover_safetensor_shards(hf_path)
+    depths = {
+        int(match.group(1))
+        for key in weight_map if (match := re.match(r"^mtp\.(\d+)\.", key)) is not None
+    }
+    assert depths, f"DSpark checkpoint has no mtp.* tensors: {hf_path}"
+    ordered = sorted(depths)
+    assert ordered == list(range(ordered[-1] + 1)
+                          ), (f"DSpark mtp depths must be contiguous from zero, got {ordered}")
+    return len(ordered)
+
+
 # ---------------------------------------------------------------------------
 # Checkpoint saver: streaming gather + FP4/FP8 re-quantize → DSV4-Flash format
 # ---------------------------------------------------------------------------
-
-# DSV4-Flash on-disk dtype layout (derived from upstream safetensors shard survey).
-#
-# FP8 (float8_e4m3fn + E8M0 scale, 128×128 block):
-#   - attn.{wq_a,wq_b,wkv,wo_a,wo_b}  directly under self_attn.*
-#     (NOT under compressor.* or indexer.compressor.* — those are BF16)
-#   - attn.indexer.wq_b                (the indexer's only FP8 leaf)
-#   - ffn.shared_experts.w{1,2,3}
-#
-# FP4 (e2m1 packed int8 + E8M0 scale, 1×32 block):
-#   - experts.{i}.w{1,2,3}.weight      (routed MoE experts only)
-#
-# BF16: everything else (embed/head, all compressor/indexer linears, ffn.gate.weight)
-# FP32: norms, sinks, hc_*, position_bias, gate_bias (see _F32_DISK_KEY_PATTERNS)
-#
-# We use an explicit FP8 whitelist rather than a shape heuristic because the
-# heuristic over-quantizes embed.weight, head.weight, and all compressor.* linears —
-# vanilla DSV4 expects those as BF16 and fails to load FP8 versions.
-#
-# All patterns operate on the final DISK-FORM key (after reverse WeightRenaming pass).
-_FP8_DISK_KEY_PATTERNS: tuple[str, ...] = (
-    # Outer attention dense linears (NOT under compressor./indexer.compressor.).
-    # Use a negative lookahead to exclude the inner blocks: inner ``compressor.wkv``
-    # ships as BF16 and we must not catch it with the same fp8 rule.
-    r"^(?:.*\.)?layers\.\d+\.attn\.(?:wq_a|wq_b|wkv|wo_a|wo_b)\.weight$",
-    # Indexer's own ``wq_b`` (only fp8 leaf the indexer carries; its inner
-    # ``compressor.{wkv,wgate}`` are bf16 and not matched here).
-    r"^(?:.*\.)?layers\.\d+\.attn\.indexer\.wq_b\.weight$",
-    # Shared experts (dense FFN, not the per-token-routed MoE experts).
-    r"^(?:.*\.)?layers\.\d+\.ffn\.shared_experts\.w[123]\.weight$",
-    # MTP (multi-token-predict) heads ship the same dense-linear set as the
-    # main blocks. They are skipped on load via ``_keys_to_ignore_on_load_unexpected``,
-    # but to keep the saver round-trip-correct (and the checkpoint vanilla-loadable
-    # when MTP is enabled), classify them identically.
-    r"^mtp\.\d+\.attn\.(?:wq_a|wq_b|wkv|wo_a|wo_b)\.weight$",
-    r"^mtp\.\d+\.attn\.indexer\.wq_b\.weight$",
-    r"^mtp\.\d+\.ffn\.shared_experts\.w[123]\.weight$",
-    r"^mtp\.\d+\.(?:e_proj|h_proj)\.weight$",
-)
-_FP8_DISK_KEY_RE = re.compile("|".join(_FP8_DISK_KEY_PATTERNS))
-
-# Disk-form keys that must be saved as FP32 even if currently BF16 in memory
-# (load_checkpoint_hp may have downcast them via the ``dtype`` arg). Upstream
-# DSV4-Flash ships these in FP32; we must match exactly:
-#   - hc_attn_* / hc_ffn_* / hc_head_*   Hyper-Connection params
-#   - attn_sink                            1D attention sink
-#   - compressor.ape                       position bias (up to 2D fp32)
-#   - ffn.gate.bias                        e_score_correction_bias on disk
-_F32_DISK_KEY_PATTERNS: tuple[str, ...] = (
-    r"^(?:.*\.)?hc_(?:attn|ffn|head)_(?:fn|base|scale)$",
-    r"^(?:.*\.)?layers\.\d+\.attn\.attn_sink$",
-    r"^(?:.*\.)?layers\.\d+\.attn\.(?:.*\.)?compressor\.ape$",
-    r"^(?:.*\.)?layers\.\d+\.ffn\.gate\.bias$",
-    r"^mtp\.\d+\.attn\.attn_sink$",
-    r"^mtp\.\d+\.attn\.(?:.*\.)?compressor\.ape$",
-    r"^mtp\.\d+\.ffn\.gate\.bias$",
-)
-_F32_DISK_KEY_RE = re.compile("|".join(_F32_DISK_KEY_PATTERNS))
-
-
-def _classify_for_save(name: str, t: "torch.Tensor") -> str:
-    """Decide which save path to take for ``t`` based on its disk-form name.
-
-    Operates on the DISK-FORM key (post reverse-mapping, matching the upstream
-    DSV4-Flash naming such as ``layers.0.ffn.experts.0.w1.weight`` and
-    ``layers.0.attn.wq_a.weight``). The output checkpoint must be loadable by
-    BOTH the patched ``model.load_checkpoint_hp`` *and* a vanilla
-    ``DeepseekV4ForCausalLM.from_pretrained`` — so the per-key dtype layout
-    has to match upstream exactly (modulo quantization noise on the FP4 / FP8
-    paths). See ``_FP8_DISK_KEY_PATTERNS`` for the explicit FP8 whitelist and
-    ``_F32_DISK_KEY_PATTERNS`` for the explicit F32-passthrough whitelist
-    (which forces fp32 output regardless of in-memory dtype).
-
-    Returns one of:
-
-    * ``'fp4_expert'`` — MoE expert weights (``experts.{i}.w{1,2,3}.weight``),
-      output ``int8`` packed e2m1 with E8M0 (``float8_e8m0fnu``) per-block
-      scales, block ``(1, 32)``.
-    * ``'fp8_e4m3'`` — dense linear weights matching ``_FP8_DISK_KEY_PATTERNS``,
-      output ``float8_e4m3fn`` with E8M0 scales, block ``(128, 128)``.
-    * ``'f32_passthrough'`` — keys matching ``_F32_DISK_KEY_PATTERNS``; written
-      as fp32 even if currently bf16 in memory.
-    * ``'bf16_passthrough'`` — everything else with floating-point dtype:
-      ``embed.weight``, ``head.weight``, all norms, all
-      ``compressor.``/``indexer.compressor.`` linears, ``ffn.gate.weight``.
-    * ``'int_passthrough'`` — integer buffers (``tid2eid``).
-    """
-    if not t.dtype.is_floating_point:
-        return "int_passthrough"
-    # MoE expert weights live under ``.experts.{i}.w{1,2,3}.weight`` on disk
-    # (but ``.shared_experts.w*`` are *dense* linears, NOT experts — caught
-    # below by the FP8 whitelist instead). The ``.experts.\d+.`` infix segment
-    # is the discriminator.
-    if re.search(r"\.experts\.\d+\.w[123]\.weight$", name) is not None:
-        return "fp4_expert"
-    if _FP8_DISK_KEY_RE.search(name) is not None:
-        return "fp8_e4m3"
-    if _F32_DISK_KEY_RE.search(name) is not None:
-        return "f32_passthrough"
-    return "bf16_passthrough"
-
-
-def _scale_key(weight_disk_key: str) -> str:
-    """Return the DSV4-Flash on-disk scale companion key for a quantized weight.
-
-    DSV4-Flash stores per-block FP4 / FP8 scales as a sibling tensor whose name
-    replaces the trailing ``.weight`` with ``.scale`` (e.g.
-    ``layers.0.attn.wq_a.weight`` ↔ ``layers.0.attn.wq_a.scale``). HF's
-    :class:`FineGrainedFP8HfQuantizer` then applies a ``.scale → .weight_scale_inv``
-    rename inside its load pipeline; the on-disk convention itself is ``.scale``.
-    """
-    assert weight_disk_key.endswith(".weight"), weight_disk_key
-    return weight_disk_key[:-len(".weight")] + ".scale"
-
-
-# ---------------------------------------------------------------------------
-# Model FQN → disk-form key: explicit rename table (decoupled from HF reverse)
-# ---------------------------------------------------------------------------
-#
-# Why this replaces HF's ``WeightConverter.reverse_transform()`` machinery:
-#
-#   The previous saver drove its reverse mapping off
-#   ``_build_checkpoint_conversion_mapping()["deepseek_v4"]`` and
-#   ``c.reverse_transform()`` for each forward converter. That approach hit
-#   two HF BLOCKER bugs requiring ~290 lines of workaround:
-#     1. Forward rules with TWO capture groups (e.g. ``self_attn.(.*?).wkv.``
-#        for HCA / CSA / indexer leaves) don't reverse cleanly —
-#        ``process_target_pattern`` only handles one group, leaving a literal
-#        ``\2`` in the reversed source that never matches. We patched this
-#        with ``_MANUAL_REV_LEAF_PATCHES``.
-#     2. Rules 178 and 182 reverse to the same source pattern
-#        (``self_attn.compressor.indexer.*``) with different targets — HF's
-#        ``rename_source_key`` walks the list and picks the first match
-#        silently, so we had to ``sort`` by ``(-src_len, -tgt_len)`` and
-#        ``dedup`` to keep the more-specific rule.
-#     Plus extra fixes for ``..`` → ``.`` regex-escape leftover, manual
-#     prefix/suffix re-application on converter outputs, etc.
-#
-# This table is the strict inverse of ``conversion_mapping["deepseek_v4"]``
-# forward rules. Each entry is a (regex, replacement) pair anchored on the
-# full model FQN (with ``model.`` prefix already stripped). Order matters:
-#   1. specific leaf rules (full-path anchored, e.g.
-#      ``^layers\.X\.self_attn\.compressor\.indexer\.kv_proj\.``) run first.
-#   2. structural prefix rules at the END (``self_attn.``→``attn.``,
-#      ``mlp.``→``ffn.``) — they catch everything not handled by a leaf rule.
-#
-# Save path is now fully decoupled from HF's reverse machinery. HF can change
-# its forward conversion_mapping freely; we only need to keep this table in
-# sync. ``tests/test_gfused/test_dsv4_rename_table.py`` is a < 5s pure-CPU
-# unit test that round-trips every representative disk-form leaf through HF
-# forward → our reverse; run it after every transformers version bump.
-_MODEL_TO_DISK_RENAMES: tuple[tuple[str, str], ...] = (
-    # ---- top-level (no ``layers.`` prefix) ----
-    (r"^embed_tokens\.weight$", "embed.weight"),
-    (r"^lm_head\.weight$", "head.weight"),
-    (r"^hc_head\.hc_fn$", "hc_head_fn"),
-    (r"^hc_head\.hc_base$", "hc_head_base"),
-    (r"^hc_head\.hc_scale$", "hc_head_scale"),
-    # ---- per-layer specific leaves (run BEFORE structural prefix) ----
-    # Hyper-Connection params (forward: hc_attn_*/hc_ffn_* → attn_hc.* / ffn_hc.*)
-    (r"^layers\.(\d+)\.attn_hc\.fn$", r"layers.\1.hc_attn_fn"),
-    (r"^layers\.(\d+)\.attn_hc\.base$", r"layers.\1.hc_attn_base"),
-    (r"^layers\.(\d+)\.attn_hc\.scale$", r"layers.\1.hc_attn_scale"),
-    (r"^layers\.(\d+)\.ffn_hc\.fn$", r"layers.\1.hc_ffn_fn"),
-    (r"^layers\.(\d+)\.ffn_hc\.base$", r"layers.\1.hc_ffn_base"),
-    (r"^layers\.(\d+)\.ffn_hc\.scale$", r"layers.\1.hc_ffn_scale"),
-    (r"^layers\.(\d+)\.hc_head\.hc_(fn|base|scale)$", r"layers.\1.hc_head_\2"),
-    # Norms
-    (r"^layers\.(\d+)\.input_layernorm\.", r"layers.\1.attn_norm."),
-    (r"^layers\.(\d+)\.post_attention_layernorm\.", r"layers.\1.ffn_norm."),
-    # Inner indexer un-flatten: model flattens indexer into compressor.indexer.*,
-    # but disk splits it across two levels (indexer.compressor.* and indexer.*).
-    (
-        r"^layers\.(\d+)\.self_attn\.compressor\.indexer\.kv_proj\.",
-        r"layers.\1.self_attn.indexer.compressor.wkv."
-    ),
-    (
-        r"^layers\.(\d+)\.self_attn\.compressor\.indexer\.gate_proj\.",
-        r"layers.\1.self_attn.indexer.compressor.wgate."
-    ),
-    (
-        r"^layers\.(\d+)\.self_attn\.compressor\.indexer\.kv_norm\.",
-        r"layers.\1.self_attn.indexer.compressor.norm."
-    ),
-    # Strip fp32-keep _position_bias_holder wrapper BEFORE the position_bias→ape rule below.
-    (
-        r"^layers\.(\d+)\.self_attn\.compressor\.indexer\._position_bias_holder\.weight$",
-        r"layers.\1.self_attn.compressor.indexer.position_bias"
-    ),
-    (
-        r"^layers\.(\d+)\.self_attn\.compressor\.indexer\.position_bias$",
-        r"layers.\1.self_attn.indexer.compressor.ape"
-    ),
-    (
-        r"^layers\.(\d+)\.self_attn\.compressor\.indexer\.q_b_proj\.",
-        r"layers.\1.self_attn.indexer.wq_b."
-    ),
-    (
-        r"^layers\.(\d+)\.self_attn\.compressor\.indexer\.weights_proj\.",
-        r"layers.\1.self_attn.indexer.weights_proj."
-    ),
-    # Outer compressor leaves (HCA + CSA outer)
-    (r"^layers\.(\d+)\.self_attn\.compressor\.kv_proj\.", r"layers.\1.self_attn.compressor.wkv."),
-    (
-        r"^layers\.(\d+)\.self_attn\.compressor\.gate_proj\.",
-        r"layers.\1.self_attn.compressor.wgate."
-    ),
-    (r"^layers\.(\d+)\.self_attn\.compressor\.kv_norm\.", r"layers.\1.self_attn.compressor.norm."),
-    # Strip fp32-keep _position_bias_holder wrapper BEFORE the position_bias→ape rule below.
-    (
-        r"^layers\.(\d+)\.self_attn\.compressor\._position_bias_holder\.weight$",
-        r"layers.\1.self_attn.compressor.position_bias"
-    ),
-    (
-        r"^layers\.(\d+)\.self_attn\.compressor\.position_bias$",
-        r"layers.\1.self_attn.compressor.ape"
-    ),
-    # Attn outer leaves (wq_a/wq_b/wkv/wo_a/wo_b) + q_a_norm + sinks
-    (r"^layers\.(\d+)\.self_attn\.q_a_proj\.", r"layers.\1.self_attn.wq_a."),
-    (r"^layers\.(\d+)\.self_attn\.q_b_proj\.", r"layers.\1.self_attn.wq_b."),
-    (r"^layers\.(\d+)\.self_attn\.kv_proj\.", r"layers.\1.self_attn.wkv."),
-    (r"^layers\.(\d+)\.self_attn\.o_a_proj\.", r"layers.\1.self_attn.wo_a."),
-    (r"^layers\.(\d+)\.self_attn\.o_b_proj\.", r"layers.\1.self_attn.wo_b."),
-    (r"^layers\.(\d+)\.self_attn\.q_a_norm\.", r"layers.\1.self_attn.q_norm."),
-    # Strip fp32-keep _sink_holder wrapper BEFORE the sinks→attn_sink rule below.
-    (r"^layers\.(\d+)\.self_attn\._sink_holder\.weight$", r"layers.\1.self_attn.sinks"),
-    (r"^layers\.(\d+)\.self_attn\.sinks$", r"layers.\1.self_attn.attn_sink"),
-    # MoE gate bias + shared_experts gate/down/up → w1/w2/w3
-    (r"^layers\.(\d+)\.mlp\.gate\.e_score_correction_bias$", r"layers.\1.mlp.gate.bias"),
-    (r"^layers\.(\d+)\.mlp\.shared_experts\.gate_proj\.", r"layers.\1.mlp.shared_experts.w1."),
-    (r"^layers\.(\d+)\.mlp\.shared_experts\.down_proj\.", r"layers.\1.mlp.shared_experts.w2."),
-    (r"^layers\.(\d+)\.mlp\.shared_experts\.up_proj\.", r"layers.\1.mlp.shared_experts.w3."),
-    # ---- structural prefix renames (MUST run LAST, after all specific leaves) ----
-    (r"^layers\.(\d+)\.self_attn\.", r"layers.\1.attn."),
-    (r"^layers\.(\d+)\.mlp\.", r"layers.\1.ffn."),
-)
-_MODEL_TO_DISK_RENAMES_COMPILED: tuple[tuple[re.Pattern, str], ...] = tuple(
-    (re.compile(src), tgt) for src, tgt in _MODEL_TO_DISK_RENAMES
-)
-
-# Module-level so the compile cost is paid once at import.
-_EXPERT_STACKED_KEY_RE = re.compile(
-    r"^(layers|mtp\.layers)\.(\d+)\.mlp\.experts\.(gate_up_proj|down_proj)$"
-)
-
-
-def _model_key_to_disk_key(model_key: str) -> str:
-    """Apply ``_MODEL_TO_DISK_RENAMES`` cascade to convert a model FQN
-    (without ``model.`` prefix) to the upstream DSV4-Flash disk-form key.
-
-    Iterative single-rule-per-step rewrite: each pass finds the first matching
-    rule, applies it, then restarts the search. Terminates when no rule
-    fires. ``max_iter`` (set to 8) guards against accidental rule loops;
-    empirically converges in ≤2 steps for current DSV4 keys (one specific
-    leaf + one structural prefix).
-
-    Parameters
-    ----------
-    model_key : str
-        Model-side FQN, e.g. ``layers.0.self_attn.q_a_proj.weight`` (already
-        stripped of the optional ``model.`` prefix).
-
-    Returns
-    -------
-    str
-        Disk-form key, e.g. ``layers.0.attn.wq_a.weight``. Keys without any
-        applicable rule pass through unchanged (e.g. bare ``norm.weight``).
-
-    Raises
-    ------
-    AssertionError
-        If the cascade does not converge within ``max_iter`` rewrites (i.e.
-        a rule keeps re-firing — bug in the rename table).
-    """
-    for _ in range(8):
-        for rgx, repl in _MODEL_TO_DISK_RENAMES_COMPILED:
-            new_key, n = rgx.subn(repl, model_key, count=1)
-            if n > 0:
-                model_key = new_key
-                break
-        else:
-            return model_key
-    raise AssertionError(
-        f"_model_key_to_disk_key did not converge on {model_key!r}; "
-        f"likely a self-retriggering rule in _MODEL_TO_DISK_RENAMES."
-    )
-
-
-def _split_per_expert(model_key: str, t: torch.Tensor) -> dict[str, torch.Tensor]:
-    """Reverse of HF's ``[MergeModulelist(dim=0), Concatenate(dim=1)]`` for
-    DSV4 MoE expert weights — split a stacked expert tensor into per-expert
-    leaves with disk-style ``mlp.experts.{i}.w{1,2,3}.weight`` keys (still
-    model-side; structural prefix ``mlp.``→``ffn.`` applied later by
-    :func:`_model_key_to_disk_key`).
-
-    Forward shapes (from ``modeling_deepseek_v4.py``):
-
-    * ``gate_up_proj``: ``(num_experts, 2 * intermediate_dim, hidden_dim)``
-      — w1 stack ``Concatenate(dim=1)`` w3 stack along dim=1.
-    * ``down_proj``: ``(num_experts, hidden_dim, intermediate_dim)``
-      — ``MergeModulelist(dim=0)`` of per-expert ``(H, I)`` tensors.
-
-    Reverse:
-
-    * gate_up_proj → ``chunk(2, dim=1)`` → two ``(N, I, H)`` halves
-      (w1_stack, w3_stack) → per-expert ``t[i]`` ⇒ ``(I, H)``.
-    * down_proj → per-expert ``t[i]`` ⇒ ``(H, I)``.
-
-    Parameters
-    ----------
-    model_key : str
-        Model FQN without ``model.`` prefix, e.g.
-        ``layers.0.mlp.experts.gate_up_proj``.
-    t : torch.Tensor
-        Stacked expert tensor with shape ``(num_experts, ...)``. For
-        non-expert keys, returned wrapped as ``{model_key: t}`` unchanged.
-
-    Returns
-    -------
-    dict[str, torch.Tensor]
-        One entry per ``(expert_idx, w_kind)`` for stacked expert tensors;
-        a single-entry dict for everything else.
-
-    Raises
-    ------
-    AssertionError
-        If ``model_key`` contains ``.experts.`` but is not a recognized
-        stacked-expert key (and is not ``.shared_experts.``), or if
-        ``gate_up_proj`` second-dim is odd (cannot split into w1/w3).
-    """
-    m = _EXPERT_STACKED_KEY_RE.match(model_key)
-    if m is None:
-        # Defensive: any .experts.-bearing key must either be a known stacked
-        # tensor handled above, or shared_experts (dense, not actually expert).
-        assert ".experts." not in model_key or ".shared_experts." in model_key, (
-            f"unexpected expert key not handled by _split_per_expert: {model_key!r}"
-        )
-        return {model_key: t}
-
-    key_prefix, layer, w_kind = m.group(1), m.group(2), m.group(3)
-    n = t.shape[0]
-
-    if w_kind == "down_proj":
-        return {
-            f"{key_prefix}.{layer}.mlp.experts.{i}.w2.weight": t[i].contiguous()
-            for i in range(n)
-        }
-
-    # gate_up_proj
-    assert t.shape[1] % 2 == 0, (
-        f"{model_key} shape {tuple(t.shape)} not divisible by 2 on dim=1 "
-        f"(cannot split into w1/w3)"
-    )
-    w1_stack, w3_stack = t.chunk(2, dim=1)
-    out: dict[str, torch.Tensor] = {}
-    for i in range(n):
-        out[f"{key_prefix}.{layer}.mlp.experts.{i}.w1.weight"] = w1_stack[i].contiguous()
-        out[f"{key_prefix}.{layer}.mlp.experts.{i}.w3.weight"] = w3_stack[i].contiguous()
-    return out
 
 
 def _rank0_finalize(
@@ -1135,6 +969,7 @@ def _rank0_finalize(
     *,
     dtype_format: Literal["quantized", "bf16"],
     preserve_mtp: bool = True,
+    is_sgl_ckpt_fmt: bool = False,
 ) -> None:
     """Finalize the parallel save on rank 0: global rename + index + aux.
 
@@ -1199,16 +1034,31 @@ def _rank0_finalize(
                         return
                     global_idx += 1
                     shard_name = f"model-{global_idx:05d}-{_INTERMEDIATE_SUFFIX}"
-                    st_torch.save_file(mtp_pending, os.path.join(save_path, shard_name))
+                    save_file(mtp_pending, os.path.join(save_path, shard_name))
                     for k in mtp_pending:
                         tensor_to_filename[k] = shard_name
                     mtp_pending = {}
                     mtp_pending_size = 0
 
+                _SGL_PHANTOM_KEYS = {"mtp.0.attn.wo_a.scale"}
+
                 for src_shard, keys in sorted(mtp_by_shard.items()):
                     src_path = os.path.join(orig_ckpt_dir, src_shard)
                     with safetensors.safe_open(src_path, framework="pt", device="cpu") as sf:
+                        shard_keys = set(sf.keys())
                         for key in keys:
+                            if key not in shard_keys:
+                                if is_sgl_ckpt_fmt and key in _SGL_PHANTOM_KEYS:
+                                    print(
+                                        f"[save_checkpoint_hp] WARN: SGL ckpt index "
+                                        f"lists {key!r} in {src_shard} but tensor "
+                                        f"missing in file; skipping (known SGL issue)",
+                                        flush=True,
+                                    )
+                                    continue
+                                raise safetensors.SafetensorError(
+                                    f"File does not contain tensor {key}"
+                                )
                             t = sf.get_tensor(key)
                             t_bytes = t.element_size() * t.nelement()
                             mtp_pending[key] = t
@@ -1241,7 +1091,7 @@ def _rank0_finalize(
                     if mtp_pending_size >= max_shard_size:
                         global_idx += 1
                         shard_name = f"model-{global_idx:05d}-{_INTERMEDIATE_SUFFIX}"
-                        st_torch.save_file(mtp_pending, os.path.join(save_path, shard_name))
+                        save_file(mtp_pending, os.path.join(save_path, shard_name))
                         for k in mtp_pending:
                             tensor_to_filename[k] = shard_name
                         mtp_pending = {}
@@ -1249,7 +1099,7 @@ def _rank0_finalize(
             if mtp_pending:
                 global_idx += 1
                 shard_name = f"model-{global_idx:05d}-{_INTERMEDIATE_SUFFIX}"
-                st_torch.save_file(mtp_pending, os.path.join(save_path, shard_name))
+                save_file(mtp_pending, os.path.join(save_path, shard_name))
                 for k in mtp_pending:
                     tensor_to_filename[k] = shard_name
             if mtp_total_bytes > 0:
@@ -1316,6 +1166,7 @@ def _rank0_finalize(
     #   ``AttributeError: 'NoneType'.get('quant_method')``. Fix: save, then
     #   re-read + pop the key from the raw JSON.
     config_for_save = deepcopy(self.config)
+    config_for_save.__dict__.pop("dspark_num_layers", None)
     if dtype_format == "bf16":
         config_for_save.quantization_config = None
         config_for_save.save_pretrained(save_path)
@@ -1361,6 +1212,7 @@ def _save_checkpoint_hp(
     *,
     dtype_format: Literal["quantized", "bf16"] = "quantized",
     preserve_mtp: bool = True,
+    save_distributed_ep_shard: bool = False,
 ) -> None:
     """Save an EP+FSDP2(+CP) model as a HF-compatible checkpoint dir.
 
@@ -1376,6 +1228,9 @@ def _save_checkpoint_hp(
         tokenizer + README files.
     max_shard_size
         Approximate per-shard byte budget (5 GiB default).
+    save_distributed_ep_shard : bool, default False
+        Save experts per EP partition in a shared directory instead of gathering
+        all experts to each parameter's owner. The wave layout below applies when enabled.
     dtype_format
         Disk dtype layout, keyword-only. Two paths are supported:
 
@@ -1393,7 +1248,7 @@ def _save_checkpoint_hp(
           touching the FP8 dequant path. Total disk size ≈ 530 GiB on full
           43L (~3.5× larger than quantized).
 
-        The two paths share the wave-based parallel save framework, EP gather,
+        The two paths share the wave-based parallel save framework, FSDP gather,
         rename table, and per-expert split — they only differ in the wave-B
         dtype dispatch and ``_rank0_finalize`` config-strip step.
 
@@ -1424,23 +1279,22 @@ def _save_checkpoint_hp(
     -----------------------------------
     Mirrors :func:`_load_checkpoint_hp`'s Phase 4 — distribute work
     across ranks via round-robin ownership over a ``(-global_numel,
-    name)``-sorted item list, processed in **waves** of ``world_size``
-    params each. No background threads, queues, CUDA events, or
+    name)``-sorted item list. Expert waves contain at most
+    ``world_size / ep_size`` params; other waves contain ``world_size``.
+    No background threads, queues, CUDA events, or
     cross-thread CUDA state.
 
     Each wave runs two sub-phases:
 
-    * **Wave-A (gather, ``world_size`` collectives)**: For each of the
-      ≤``world_size`` params in the wave, every rank participates in
-      one gather (``DTensor.from_local + full_tensor + dist.all_gather``
-      2-step for experts; plain ``full_tensor()`` otherwise). The
-      round-robin **owner rank** ``i % world_size`` (i within wave)
-      synchronously D2H-copies the result to CPU; non-owners drop.
+    * **Wave-A (gather)**: Each expert parameter is restored only within
+      its EP partition's FSDP mesh. Mesh-local rank ``i`` owns that
+      partition's CPU tensor; there is no cross-EP gather. Other parameters
+      use ``full_tensor()`` with global rank ``i`` as owner.
       Each rank holds **at most one** owned tensor in CPU memory after
       Wave-A (last wave may have fewer).
     * **Wave-B (per-rank parallel CPU + disk)**: With no further
       collectives, every rank independently splits stacked experts
-      into per-expert leaves, renames model FQN → disk-form key via
+      into per-expert leaves with global expert IDs, renames model FQN → disk-form key via
       :func:`_model_key_to_disk_key`, casts to on-disk dtype, and
       streams to a rank-private shard file
       (``model-rank{r:02d}-{i:05d}-of-XXXXX.safetensors``). All
@@ -1471,24 +1325,14 @@ def _save_checkpoint_hp(
 
     Memory budget (DSV4-Flash, fp32 case, per rank):
 
-    * GPU peak: dominated by the 2-step expert gather inside Wave-A
-      — ``ep_local_full`` (~3.75 GiB) + ``ep_chunks`` (``ep_size`` ×
-      ~3.75 = ~30 GiB) + ``cat(t)`` (~30 GiB) all alive simultaneously
-      just before ``del ep_chunks``, plus FSDP-sharded local model +
-      caches. Roughly ~64-80 GiB transient on H20 96 GiB. After
-      ``del ep_chunks`` peak drops to ~30 GiB (just ``t``).
-    * CPU peak in Wave-A: **at most one owned tensor** per rank
-      (~30 GiB for the biggest expert), not the sum of all owned.
-    * CPU peak in Wave-B: one expert split intermediate (~30 GiB) +
-      pending shard buffer (~5 GiB) ≈ ~35 GiB transient. Drops to
-      pending size between waves.
+    * Expert GPU staging: one EP-local parameter restored over FSDP;
+      the complete cross-EP tensor is never materialized.
+    * CPU staging in Wave-A: **at most one owned tensor** per rank,
+      containing only this EP partition's experts.
+    * Wave-B additionally retains the pending shard buffer and dtype
+      conversion temporaries.
 
     bf16-loaded paths halve all expert sizes.
-
-    DSV4-Pro caveat: fp32 ``gate_up_proj`` is ~67 GiB → 2-step gather
-    transient on H20 will OOM. A chunked variant of the 2-step gather
-    (mirror of load Phase B's chunked all_reduce) is left as
-    follow-up; bf16 path works as-is.
 
     Notes
     -----
@@ -1508,8 +1352,6 @@ def _save_checkpoint_hp(
       automatically — caller should ``rmtree`` first.
     """
     import time as _time
-
-    import safetensors.torch
 
     assert dtype_format in ("quantized", "bf16"), dtype_format
 
@@ -1558,6 +1400,7 @@ def _save_checkpoint_hp(
     local_shard_idx = 0
     local_tensor_to_filename: dict[str, str] = {}
     local_total_size_bytes = 0
+    expert_dtype, is_sgl_ckpt_fmt = resolve_dsv4_export_dtypes(self.config)
 
     def _flush() -> None:
         """Write current ``pending`` to a per-rank numbered shard file."""
@@ -1567,7 +1410,7 @@ def _save_checkpoint_hp(
         local_shard_idx += 1
         shard_name = (f"model-rank{rank:02d}-{local_shard_idx:05d}-{placeholder_shard_suffix}")
         shard_path = os.path.join(save_path, shard_name)
-        safetensors.torch.save_file(pending, shard_path)
+        save_file(pending, shard_path)
         for key, tensor in pending.items():
             local_tensor_to_filename[key] = shard_name
             local_total_size_bytes += tensor.element_size() * tensor.nelement()
@@ -1616,17 +1459,26 @@ def _save_checkpoint_hp(
         )
 
     # ------------------------------------------------------------------
-    # 2) Wave loop — each wave gathers ``world_size`` params (last may be
-    #    short) so every rank holds AT MOST ONE owned tensor in CPU at
+    # 2) Wave loop — expert waves use one writer per EP partition so
+    #    every rank holds AT MOST ONE owned tensor in CPU at
     #    a time, then writes it before the next wave's gather. Errors
     #    in Wave-B are recorded locally; subsequent waves still
     #    participate in the gather collectives so no rank deadlocks
     #    waiting on a failed peer. Final ``_spread_fail`` propagates
     #    after the loop.
     # ------------------------------------------------------------------
-    waves: list[list[tuple[str, torch.Tensor]]] = [
-        sorted_items[i:i + world_size] for i in range(0, len(sorted_items), world_size)
-    ]
+    # sorted_items is every (name, tensor), biggest first. groupby emits consecutive
+    # expert-only or dense-only runs so one wave never mixes the two collectives.
+    # Only distributed EP saves split waves by kind and use one writer per partition.
+    waves: list[list[tuple[str, torch.Tensor]]] = []
+    for is_expert, items in groupby(
+        sorted_items,
+        key=lambda kv: save_distributed_ep_shard and
+        (".experts.gate_up_proj" in kv[0] or ".experts.down_proj" in kv[0]),
+    ):
+        items = list(items)
+        wave_size = world_size // self._ep_size if is_expert else world_size
+        waves.extend(items[i:i + wave_size] for i in range(0, len(items), wave_size))
     if is_rank0:
         print(
             f"[save_checkpoint_hp] waves: {len(waves)} (≤{world_size} params each, "
@@ -1641,39 +1493,40 @@ def _save_checkpoint_hp(
         _tw0 = _time.time()
 
         # ---------- Wave-A: gather (at most one owned per rank) ----------
-        my_owned: list[tuple[str, torch.Tensor]] = []
+        my_owned: list[tuple[str, torch.Tensor, int]] = []
         for i, (name, p) in enumerate(wave):
             owner = i % world_size
+            expert_offset = 0
             is_expert_weight = (".experts.gate_up_proj" in name or ".experts.down_proj" in name)
 
             if isinstance(p, DTensor):
+                local = p.to_local()
+                local_is_fp8 = isinstance(local, Fp8TensorAg)
+                if local_is_fp8:
+                    local = local._tensor
                 if is_expert_weight and self._ep_size > 1:
-                    # Two-step gather to recover expert weights in MODEL ORDER.
-                    #
-                    # Expert weights are sharded on two mesh dims:
-                    #   ep      (slow): ep_idx holds experts [ep_idx * num_local ..)
-                    #   ep_fsdp (fast): FSDP2 further shards the local block
-                    #
-                    # A naive ``DTensor.from_local(mesh=(ep_fsdp, ep),
-                    # placements=[Shard(0), Shard(0)]).full_tensor()`` reassembles in
-                    # MESH row-major order (ep_fsdp slow, ep fast), transposing the
-                    # expert layout. Fix: gather ep_fsdp first (correct order within
-                    # each EP slot), then ``dist.all_gather`` over ep to concatenate
-                    # slots in ep_idx order → full expert tensor.
-                    local = p.to_local().contiguous()
-                    dt_fsdp = DTensor.from_local(
-                        local,
-                        device_mesh=self._ep_fsdp_mesh,
-                        placements=[Shard(0)],
-                    )
-                    ep_local_full = dt_fsdp.full_tensor()  # (num_local, ...)
-
-                    ep_chunks = [torch.empty_like(ep_local_full) for _ in range(self._ep_size)]
-                    dist.all_gather(ep_chunks, ep_local_full, group=self._ep_group)
-                    t = torch.cat(ep_chunks, dim=0)  # (num_experts, ...)
-                    del ep_local_full, ep_chunks
+                    t = gather_ep_partition(p, local, self._ep_fsdp_mesh)
+                    if save_distributed_ep_shard:
+                        # Each partition owns its local experts, numbered globally on disk.
+                        owner = int(self._ep_fsdp_mesh.mesh[i].item())
+                        expert_offset = self._ep_rank * p.shape[0]
+                    else:
+                        ep_chunks = [torch.empty_like(t) for _ in range(self._ep_size)]
+                        dist.all_gather(ep_chunks, t, group=self._ep_group)
+                        t = torch.cat(ep_chunks, dim=0)
+                        del ep_chunks
                 else:
-                    t = p.full_tensor()
+                    gather_param = p
+                    if local_is_fp8:
+                        # 这段逻辑暂时没有被测试过，因为目前只有 MoE weights 是 fp8，后续其他会加上的。
+                        gather_param = DTensor.from_local(
+                            local,
+                            device_mesh=p.device_mesh,
+                            placements=p.placements,
+                            shape=p.shape,
+                            stride=p.stride(),
+                        )
+                    t = gather_param.full_tensor()
             else:
                 t = p.detach()
 
@@ -1684,7 +1537,7 @@ def _save_checkpoint_hp(
             # ``state_dict()`` keys have a ``model.`` prefix for
             # inner-model params; rename table operates on the bare FQN.
             model_key = name.removeprefix("model.")
-            my_owned.append((model_key, t.cpu()))
+            my_owned.append((model_key, t.cpu(), expert_offset))
             del t
 
         # Reclaim GPU caches from the wave's gather transients before disk work.
@@ -1699,55 +1552,18 @@ def _save_checkpoint_hp(
         if write_err is None:
             try:
                 while my_owned:
-                    model_key, t_cpu = my_owned.pop(0)
-                    realized = _split_per_expert(model_key, t_cpu)
+                    model_key, t_cpu, expert_offset = my_owned.pop(0)
+                    for disk_key, out_tensor in iter_disk_checkpoint_tensors(
+                        model_key,
+                        t_cpu,
+                        dtype_format=dtype_format,
+                        expert_dtype=expert_dtype,
+                        is_sgl_ckpt_fmt=is_sgl_ckpt_fmt,
+                        include_mtp=preserve_mtp,
+                        expert_offset=expert_offset,
+                    ):
+                        _add(disk_key, out_tensor)
                     del t_cpu
-                    for mk, mv in realized.items():
-                        mtp_m = re.match(r"^mtp\.layers\.(\d+)\.(.+)$", mk)
-                        if mtp_m is not None:
-                            mtp_depth = int(mtp_m.group(1))
-                            logical_layer_key = f"layers.{mtp_depth}.{mtp_m.group(2)}"
-                            disk_key = _model_key_to_disk_key(logical_layer_key)
-                            disk_key = disk_key.replace(
-                                f"layers.{mtp_depth}.",
-                                f"mtp.{mtp_depth}.",
-                                1,
-                            )
-                        else:
-                            disk_key = _model_key_to_disk_key(mk)
-                        cls = _classify_for_save(disk_key, mv)
-                        if dtype_format == "quantized":
-                            # Strict DSV4-Flash layout: emit FP4/FP8 codes plus
-                            # E8M0 ``.scale`` companion key for every quantized
-                            # weight; non-quantized leaves stay bf16/fp32/int.
-                            if cls == "fp4_expert":
-                                packed, scale = quant_fp4_e2m1_scale_e8m0_packed(mv)
-                                _add(disk_key, packed)
-                                _add(_scale_key(disk_key), scale)
-                            elif cls == "fp8_e4m3":
-                                qfp8, scale = quant_fp8_e4m3_scale_e8m0(mv)
-                                _add(disk_key, qfp8)
-                                _add(_scale_key(disk_key), scale)
-                            elif cls == "f32_passthrough":
-                                _add(disk_key, mv.to(torch.float32))
-                            elif cls == "bf16_passthrough":
-                                _add(disk_key, mv.to(torch.bfloat16))
-                            elif cls == "int_passthrough":
-                                _add(disk_key, mv)
-                            else:
-                                raise RuntimeError(f"unhandled save class {cls!r} for {disk_key}")
-                        else:  # dtype_format == "bf16"
-                            # Legacy bf16 fold: fp4_expert / fp8_e4m3 / bf16_passthrough
-                            # all → bf16. f32_passthrough → fp32. int → unchanged.
-                            if cls in ("fp4_expert", "fp8_e4m3", "bf16_passthrough"):
-                                _add(disk_key, mv.to(torch.bfloat16))
-                            elif cls == "f32_passthrough":
-                                _add(disk_key, mv.to(torch.float32))
-                            elif cls == "int_passthrough":
-                                _add(disk_key, mv)
-                            else:
-                                raise RuntimeError(f"unhandled save class {cls!r} for {disk_key}")
-                        del mv
             except BaseException as e:  # noqa: BLE001
                 write_err = e
         my_owned.clear()  # drop refs even on the skipped-after-failure path
@@ -1756,10 +1572,9 @@ def _save_checkpoint_hp(
         _t_write_total += _tw2 - _tw1
 
         if is_rank0:
-            n_owned_r0 = sum(1 for i in range(len(wave)) if i % world_size == 0)
             print(
                 f"[save_checkpoint_hp]   wave {wave_idx + 1}/{len(waves)} "
-                f"{len(wave)} params ({n_owned_r0} owned by rank0): "
+                f"{len(wave)} params: "
                 f"gather={_tw1 - _tw0:.2f}s write(rank0)={_tw2 - _tw1:.2f}s",
                 flush=True,
             )
@@ -1822,6 +1637,7 @@ def _save_checkpoint_hp(
                 max_shard_size=max_shard_size,
                 dtype_format=dtype_format,
                 preserve_mtp=preserve_mtp,
+                is_sgl_ckpt_fmt=is_sgl_ckpt_fmt,
             )
         except BaseException as e:  # noqa: BLE001
             finalize_err = e

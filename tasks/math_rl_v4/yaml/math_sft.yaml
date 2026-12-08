@@ -7,7 +7,7 @@ training:
   train_mbs: 1
   seq_length: 4096
   data_parallel_random_init: False
-  save_interval: 5000
+  save_interval: 20
   num_train_epoches: 1
   comput_attn_mask: False
   sort_batched: False
@@ -15,8 +15,8 @@ training:
 
 policy:
   dist_config:
-    tensor_model_parallel_size: 1
-    pipeline_model_parallel_size: 1
+    tensor_model_parallel_size: 2
+    pipeline_model_parallel_size: 2
   model_arch: "qwen2"
   without_ref: True
   hf_model_path: "hf-hub/Qwen/Qwen2.5-Math-1.5B"

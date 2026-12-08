@@ -1,3 +1,4 @@
+import math
 import uuid
 from typing import Any, Dict, List, Tuple
 
@@ -6,8 +7,6 @@ import torch.distributed as dist
 from typing_extensions import override
 
 from megatron.core import mpu, parallel_state
-from megatron.core.datasets.data_schedule import DefaultDynamicCPScheduler
-from megatron.core.datasets.data_schedule_utils import _get_global_seqlens_and_ids
 from megatron.core.extensions.transformer_engine import get_thd_partitioned_indices
 from megatron.core.packed_seq_params import PackedSeqParams
 
@@ -20,29 +19,53 @@ from gpatch_v4.utils import (
     BroadcastUtils,
     get_ltor_masks_and_position_ids,
     get_tensor_on_this_cp_rank,
+    log,
+    metadata_scalar,
     pad_3d_seq_dim,
     pad_or_truncate_last_dim,
 )
 from gpatch_v4.utils.dynamic_cp_utils import (
     _round_up,
-    sft_dyn_cp_schedule_default,
-    sft_dyn_cp_schedule_smart_padding,
+    compute_dyn_cp_response_span,
+    dyn_cp_schedule_default,
+    dyn_cp_schedule_smart_padding,
+    flatten_teacher_hidden_for_sft_pack,
+    restore_packed_teacher_hidden,
 )
 
 
 class SamplerGenerateFuncLLM(SamplerGenerateFunc):
     """LLM-specific sampler generation function."""
     @override
-    async def __call__(self, config, infer_engine, idx, tokenizer, batched_data,
-                       sampling_repeat_n) -> Dict[str, List[Any]]:
+    async def __call__(
+        self,
+        config,
+        infer_engine,
+        idx,
+        tokenizer,
+        batched_data,
+        sampling_repeat_n,
+        is_eval: bool = False
+    ) -> Dict[str, List[Any]]:
         rank_unique_ids = batched_data["unique_id"]
         prompt_token_ids = batched_data["prompt_token_ids"]
         prompt_lens = batched_data["prompt_lens"]
         gt_label = batched_data["gt_label"]
 
+        infer_engine_cfg = config.sampler.infer_engine_configs[idx]
         sampling_params = infer_engine.get_sampling_params_from_config(
-            config.sampler.infer_engine_configs[idx], tokenizer.eos_token_id
+            infer_engine_cfg,
+            tokenizer.eos_token_id,
+            is_eval=is_eval,
         )
+        if is_eval:
+            log(
+                f"[GRPO EVAL SAMPLING] infer_engine_idx={idx} is_eval={is_eval} "
+                f"eval_generate_params={infer_engine_cfg.eval_generate_params} "
+                f"eval_sampling_repeat_n={config.training.eval_sampling_repeat_n} "
+                f"sampling_repeat_n={sampling_repeat_n} "
+                f"effective_sampling_params={sampling_params}"
+            )
         async_gens = []
         for i in range(len(prompt_token_ids)):
             for j in range(sampling_repeat_n):
@@ -67,8 +90,21 @@ class SamplerGenerateFuncLLM(SamplerGenerateFunc):
         unique_id_list = []
         rollout_log_probs_lst = []
 
-        num_layers = config.policy.hf_config.num_hidden_layers
-        moe_router_topk = getattr(config.policy.hf_config, "num_experts_per_tok", None)
+        hf_cfg = config.policy.hf_config
+        # VL / qwen4_exp nest text under text_config; omni under thinker_config.
+        if hasattr(hf_cfg, "thinker_config") and hasattr(hf_cfg.thinker_config, "text_config"):
+            text_cfg = hf_cfg.thinker_config.text_config
+        elif getattr(hf_cfg, "text_config", None) is not None:
+            text_cfg = hf_cfg.text_config
+        else:
+            text_cfg = hf_cfg
+        override_num_layers = infer_engine_cfg.model_override_args.get("num_hidden_layers", None)
+        if override_num_layers is not None:
+            num_layers = int(override_num_layers)
+        else:
+            num_layers = text_cfg.num_hidden_layers
+
+        moe_router_topk = getattr(text_cfg, "num_experts_per_tok", None)
 
         for gi, gen_out in enumerate(gen_outputs):
             i = gi // sampling_repeat_n
@@ -98,6 +134,18 @@ class SamplerGenerateFuncLLM(SamplerGenerateFunc):
             rollout_log_probs_lst.append(full_lp)
 
             routed_experts = process_routed_experts(one_output, num_layers, moe_router_topk)
+            if config.training.moe_router_replay:
+                if routed_experts is None:
+                    raise RuntimeError(
+                        "moe_router_replay is enabled, but SGLang did not return "
+                        "routed_experts"
+                    )
+                expected_shape = (len(token), num_layers, int(moe_router_topk))
+                if tuple(routed_experts.shape) != expected_shape:
+                    raise ValueError(
+                        f"routed_experts shape {tuple(routed_experts.shape)} != "
+                        f"expected {expected_shape}"
+                    )
             routed_experts_list.append(routed_experts)
 
         rollout_batch = dict(
@@ -114,6 +162,24 @@ class SamplerGenerateFuncLLM(SamplerGenerateFunc):
 
 
 class PrepareDataForwardLLM(OnlineMtpSftMixin, PrepareDataForward):
+    def _rl_train_cp_chunk_data(
+        self,
+        tokens: torch.Tensor,
+        position_ids: None | torch.Tensor,
+        attention_mask: None | torch.Tensor,
+    ):
+        tokens = get_tensor_on_this_cp_rank(tokens, 1, key_name="tokens")
+        attention_mask = get_tensor_on_this_cp_rank(attention_mask, 2, key_name="attention_mask")
+        position_ids = get_tensor_on_this_cp_rank(position_ids, 1, key_name="position_ids")
+        return tokens, position_ids, attention_mask
+
+    def rl_train_cp_chunk_single_data(
+        self,
+        data: torch.Tensor,
+    ):
+        local_data = get_tensor_on_this_cp_rank(data, 1, key_name="target")
+        return local_data
+
     @override
     def model_forward_only(
         self,
@@ -125,9 +191,19 @@ class PrepareDataForwardLLM(OnlineMtpSftMixin, PrepareDataForward):
     ) -> Dict[str, Any]:
         model_fwd_args = {}
         vocab_size = kwargs.get("vocab_size", 0)
+        ppo_pack_seq = kwargs.get("ppo_pack_seq", False)
 
         tokens_l = []
         for batch in batches:
+            current_seq_len = int(batch["sequence_lengths"].item())
+            assert current_seq_len <= seqlen, (
+                f"sample sequence length {current_seq_len} exceeds configured sequence length "
+                f"{seqlen}; overlong data must be truncated in the dataset"
+            )
+            assert batch["tokens"].shape[-1] <= seqlen, (
+                f"input sequence length {batch['tokens'].shape[-1]} exceeds configured "
+                f"sequence length {seqlen}; overlong data must be truncated in the dataset"
+            )
             tokens_l.append(
                 pad_or_truncate_last_dim(
                     batch["tokens"],
@@ -147,12 +223,12 @@ class PrepareDataForwardLLM(OnlineMtpSftMixin, PrepareDataForward):
         if attention_mask is not None:
             attention_mask = attention_mask.expand(tokens.size(0), -1, -1, -1)
 
-        if dist.get_world_size(mpu.get_context_parallel_group()) > 1:
-            tokens = get_tensor_on_this_cp_rank(tokens, 1, key_name="tokens")
-            attention_mask = get_tensor_on_this_cp_rank(
-                attention_mask, 2, key_name="attention_mask"
+        # thd packing handles CP internally (preprocess_packed_seqs), mirroring
+        # grpo_train which also skips the bshd CP chunk when ppo_pack_seq.
+        if dist.get_world_size(mpu.get_context_parallel_group()) > 1 and not ppo_pack_seq:
+            tokens, position_ids, attention_mask = self._rl_train_cp_chunk_data(
+                tokens, position_ids, attention_mask
             )
-            position_ids = get_tensor_on_this_cp_rank(position_ids, 1, key_name="position_ids")
 
         model_fwd_args["input_ids"] = tokens
         model_fwd_args["position_ids"] = position_ids
@@ -175,12 +251,25 @@ class PrepareDataForwardLLM(OnlineMtpSftMixin, PrepareDataForward):
         advantages_l = []
         mask_l = []
         logprobs_l = []
+        prev_per_token_entropies_l = []
         ref_logprobs_l = []
         rollout_logprobs_l = []
+        token_weights_l = []
         sequence_lengths_l = []
         has_rollout_logprobs = "rollout_log_probs" in batches[0]
         has_ref_logprobs = "ref_logprobs" in batches[0]
+        has_prev_per_token_entropies = "prev_per_token_entropies" in batches[0]
+        has_token_weights = "token_weights" in batches[0]
         for batch in batches:
+            current_seq_len = int(batch["sequence_lengths"].item())
+            assert current_seq_len <= seqlen, (
+                f"sample sequence length {current_seq_len} exceeds configured sequence length "
+                f"{seqlen}; overlong data must be truncated in the dataset"
+            )
+            assert batch["tokens"].shape[-1] <= seqlen, (
+                f"input sequence length {batch['tokens'].shape[-1]} exceeds configured "
+                f"sequence length {seqlen}; overlong data must be truncated in the dataset"
+            )
             tokens_l.append(
                 pad_or_truncate_last_dim(
                     batch['tokens'],
@@ -193,6 +282,10 @@ class PrepareDataForwardLLM(OnlineMtpSftMixin, PrepareDataForward):
             advantages_l.append(pad_or_truncate_last_dim(batch['advantages'], seqlen - 1, 0))
             mask_l.append(pad_or_truncate_last_dim(batch['mask'], seqlen - 1, 0))
             logprobs_l.append(pad_or_truncate_last_dim(batch['logprobs'], seqlen - 1, 0))
+            if has_prev_per_token_entropies:
+                prev_per_token_entropies_l.append(
+                    pad_or_truncate_last_dim(batch["prev_per_token_entropies"], seqlen - 1, 0)
+                )
             if has_ref_logprobs:
                 ref_logprobs_l.append(
                     pad_or_truncate_last_dim(batch['ref_logprobs'], seqlen - 1, 0)
@@ -201,12 +294,20 @@ class PrepareDataForwardLLM(OnlineMtpSftMixin, PrepareDataForward):
                 rollout_logprobs_l.append(
                     pad_or_truncate_last_dim(batch['rollout_log_probs'], seqlen - 1, 0)
                 )
+            if has_token_weights:
+                token_weights = batch["token_weights"]
+                if token_weights.numel() == 1:
+                    token_weights_l.append(token_weights.reshape(1))
+                else:
+                    token_weights_l.append(pad_or_truncate_last_dim(token_weights, seqlen - 1, 0))
             sequence_lengths_l.append(batch['sequence_lengths'])
 
         tokens = torch.stack(tokens_l).cuda(non_blocking=non_blocking)
         advantages = torch.stack(advantages_l)
         mask = torch.stack(mask_l)
         logprobs = torch.stack(logprobs_l)
+        if has_prev_per_token_entropies:
+            prev_per_token_entropies = torch.stack(prev_per_token_entropies_l)
         ref_logprobs = torch.stack(ref_logprobs_l) if has_ref_logprobs else None
         rollout_log_probs = torch.stack(rollout_logprobs_l) if has_rollout_logprobs else None
         sequence_lengths = torch.stack(sequence_lengths_l)
@@ -227,11 +328,9 @@ class PrepareDataForwardLLM(OnlineMtpSftMixin, PrepareDataForward):
         )
 
         if dist.get_world_size(mpu.get_context_parallel_group()) > 1 and not ppo_pack_seq:
-            tokens = get_tensor_on_this_cp_rank(tokens, 1, key_name="tokens")
-            attention_mask = get_tensor_on_this_cp_rank(
-                attention_mask, 2, key_name="attention_mask"
+            tokens, position_ids, attention_mask = self._rl_train_cp_chunk_data(
+                tokens, position_ids, attention_mask
             )
-            position_ids = get_tensor_on_this_cp_rank(position_ids, 1, key_name="position_ids")
 
         batch = {
             "tokens": tokens,
@@ -246,8 +345,12 @@ class PrepareDataForwardLLM(OnlineMtpSftMixin, PrepareDataForward):
             'mtp_labels': mtp_labels,
             'mtp_loss_mask': mtp_loss_mask,
         }
+        if has_prev_per_token_entropies:
+            batch["prev_per_token_entropy"] = prev_per_token_entropies
         if has_rollout_logprobs:
             batch["rollout_log_probs"] = rollout_log_probs
+        if has_token_weights:
+            batch["token_weights"] = torch.stack(token_weights_l)
 
         if "sample_mask" in batches[0]:
             sample_mask_l = []
@@ -257,6 +360,9 @@ class PrepareDataForwardLLM(OnlineMtpSftMixin, PrepareDataForward):
 
         if "global_retention_ratio" in batches[0]:
             batch['global_retention_ratio'] = batches[0]['global_retention_ratio'].cuda()
+
+        if "entropy_aux_figures" in batches[0]:
+            batch['entropy_aux_figures'] = batches[0]['entropy_aux_figures'].cuda()
 
         required_keys = set()
         if mpu.get_pipeline_model_parallel_world_size() == 1:
@@ -271,9 +377,12 @@ class PrepareDataForwardLLM(OnlineMtpSftMixin, PrepareDataForward):
                 required_keys.update(
                     (
                         "tokens", "advantages", "mask", "prev_log_probs", "ref_log_probs",
-                        "rollout_log_probs", 'target', 'sample_mask', 'global_retention_ratio'
+                        "rollout_log_probs", 'target', 'sample_mask', 'global_retention_ratio',
+                        'entropy_aux_figures', "token_weights"
                     )
                 )
+                if has_prev_per_token_entropies:
+                    required_keys.add("prev_per_token_entropy")
                 # mtp requires positon_ids and labels
                 if self.config.training.online_mtp_sft:
                     required_keys.add("position_ids")
@@ -316,6 +425,15 @@ class PrepareDataForwardLLM(OnlineMtpSftMixin, PrepareDataForward):
         mask_l = []
         sequence_lengths_l = []
         for batch in batches:
+            current_seq_len = int(batch["sequence_lengths"].item())
+            assert current_seq_len <= seqlen, (
+                f"sample sequence length {current_seq_len} exceeds configured sequence length "
+                f"{seqlen}; overlong data must be truncated in the dataset"
+            )
+            assert batch["tokens"].shape[-1] <= seqlen, (
+                f"input sequence length {batch['tokens'].shape[-1]} exceeds configured "
+                f"sequence length {seqlen}; overlong data must be truncated in the dataset"
+            )
             tokens_l.append(
                 pad_or_truncate_last_dim(
                     batch['tokens'],
@@ -398,6 +516,133 @@ class PrepareDataForwardLLM(OnlineMtpSftMixin, PrepareDataForward):
         )
         return batch, fwd_kwargs
 
+    def rm_train(
+        self,
+        batches: List[Dict[str, Any]],
+        seq_len: int,
+        pad_token_id: int,
+        comput_attn_mask: bool = True,
+        pad_with_random_token: bool = False,
+        **kwargs,
+    ) -> Tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor]]:
+        """Prepare a micro-batch for Bradley-Terry reward-model training.
+
+        The dataset yields each preference pair with **separate** keys
+        ``chosen_tokens`` / ``rejected_tokens`` (unpadded ``[T]``) plus their
+        ``chosen_sequence_length`` / ``rejected_sequence_length`` (valid-token
+        count). The micro-batch is fused here as a chosen block followed by a
+        rejected block, so ``rm_bt`` splits it in half. Unlike ``sft_train``
+        there is no label shift: the model reads the whole sequence and the
+        scalar reward is pooled at the last valid token (``sequence_lengths -
+        1``). Context parallel is not supported.
+
+        Parameters
+        ----------
+        batches : list of dict
+            Each item is one pair with ``chosen_tokens`` ``[T]``,
+            ``rejected_tokens`` ``[T]`` (unpadded) and their scalar
+            ``chosen_sequence_length`` / ``rejected_sequence_length``. The fused
+            micro-batch puts all chosen sequences first, then all rejected.
+
+        Returns
+        -------
+        Tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor]]
+            ``(batch, fwd_kwargs)``; ``batch["sequence_lengths"]`` shape ``[B]``.
+        """
+        assert dist.get_world_size(mpu.get_context_parallel_group()) == 1, \
+            "rm_train (output_scalar reward model) does not support context parallel yet"
+        non_blocking = True
+        vocab_size = kwargs.get("vocab_size", 0)
+
+        def _pad(toks):
+            return pad_or_truncate_last_dim(
+                toks,
+                seq_len,
+                pad_token_id,
+                pad_with_random_token=pad_with_random_token,
+                vocab_size=vocab_size,
+            )
+
+        chosen_tokens_l = []
+        rejected_tokens_l = []
+        chosen_seqlen_l = []
+        rejected_seqlen_l = []
+        for batch in batches:
+            required = (
+                "chosen_tokens",
+                "rejected_tokens",
+                "chosen_sequence_length",
+                "rejected_sequence_length",
+            )
+            assert all(k in batch for k in required), \
+                f"reward model dataset must provide {required}"
+            chosen_tokens_l.append(_pad(batch["chosen_tokens"]))
+            rejected_tokens_l.append(_pad(batch["rejected_tokens"]))
+            chosen_seqlen_l.append(int(batch["chosen_sequence_length"]))
+            rejected_seqlen_l.append(int(batch["rejected_sequence_length"]))
+
+        # chosen block first, then rejected block (rm_bt splits the micro-batch in half)
+        tokens_l = chosen_tokens_l + rejected_tokens_l
+        seqlen_l = chosen_seqlen_l + rejected_seqlen_l
+        tokens = torch.stack(tokens_l).view(len(tokens_l), -1)
+        sequence_lengths = torch.tensor(seqlen_l, dtype=torch.long).clamp(max=seq_len)
+        attention_mask, _, position_ids = get_ltor_masks_and_position_ids(
+            data=tokens,
+            eod_token=pad_token_id,
+            reset_position_ids=False,
+            reset_attention_mask=False,
+            eod_mask_loss=False,
+            compute_attention_mask=comput_attn_mask,
+        )
+
+        batch = {
+            "tokens": tokens,
+            "attention_mask": attention_mask,
+            "position_ids": position_ids,
+            "sequence_lengths": sequence_lengths,
+        }
+        required_keys = set()
+        if mpu.get_pipeline_model_parallel_world_size() == 1:
+            required_keys.update(batch.keys())
+        else:
+            required_keys.add("attention_mask")
+            required_keys.add("position_ids")
+            if mpu.is_pipeline_first_stage():
+                required_keys.add("tokens")
+            if mpu.is_pipeline_last_stage():
+                required_keys.update(("tokens", "sequence_lengths"))
+
+        batch = {
+            key:
+                (
+                    val.cuda(non_blocking=non_blocking)
+                    if key in required_keys and val is not None else None
+                )
+            for key, val in batch.items()
+        }
+
+        fwd_kwargs = dict(
+            input_ids=batch.pop("tokens"),
+            position_ids=batch.pop("position_ids"),
+            attention_mask=batch.pop("attention_mask"),
+            labels=None,
+        )
+        return batch, fwd_kwargs
+
+    @override
+    def prepare_loss_weights(
+        self,
+        loss_weights: torch.Tensor,
+        seq_len: int,
+    ) -> torch.Tensor:
+        if loss_weights.shape[-1] <= seq_len:
+            loss_weights = pad_or_truncate_last_dim(loss_weights, seq_len + 1, 0.0)
+            loss_weights = loss_weights[1:]
+        else:
+            loss_weights = loss_weights[1:]
+            loss_weights = loss_weights[-seq_len:]
+        return loss_weights
+
     def _prepare_tokens_and_labels(
         self,
         tokens: torch.Tensor,
@@ -475,6 +720,8 @@ class PrepareDataForwardLLM(OnlineMtpSftMixin, PrepareDataForward):
         vocab_size = kwargs.get("vocab_size", 0)
         token_list = []
         label_list = []
+        loss_weights_list = []
+        loss_weights = None
         square_averaging_weight_list = []
         for i, batch in enumerate(batches):
             token, label, _ = self._prepare_tokens_and_labels(
@@ -488,10 +735,19 @@ class PrepareDataForwardLLM(OnlineMtpSftMixin, PrepareDataForward):
 
             token_list.append(token)
             label_list.append(label)
+            if "loss_weights" in batch:
+                lw = batch["loss_weights"]
+                lw = self.prepare_loss_weights(lw, seq_len)
+                loss_weights_list.append(lw)
             if "square_averaging_weight" in batch:
                 square_averaging_weight_list.append(batch["square_averaging_weight"])
         tokens = torch.stack(token_list).view(len(token_list), -1).cuda(non_blocking=True)
         labels = torch.stack(label_list).view(len(token_list), -1).cuda(non_blocking=True)
+
+        if len(loss_weights_list) > 0:
+            assert len(loss_weights_list) == len(token_list)
+            loss_weights = torch.stack(loss_weights_list).view(len(loss_weights_list),
+                                                               -1).cuda(non_blocking=True)
         square_averaging_weights = None
         if len(square_averaging_weight_list) > 0:
             assert len(square_averaging_weight_list) == len(token_list)
@@ -502,24 +758,33 @@ class PrepareDataForwardLLM(OnlineMtpSftMixin, PrepareDataForward):
         attention_mask, loss_mask, position_ids = get_ltor_masks_and_position_ids(
             labels, -100, False, False, True, compute_attention_mask=comput_attn_mask
         )
+        online_train_dspark = self.config.training.online_train_dspark
+        if online_train_dspark:
+            full_input_ids = tokens.clone().detach()
         full_loss_mask = loss_mask
-
+        full_labels = labels.clone().detach()  # full tensor unchunked
         if dist.get_world_size(mpu.get_context_parallel_group()) > 1:
             tokens, labels, loss_mask, position_ids, attention_mask = (
                 self._sft_train_cp_chunk_data(
                     tokens, labels, loss_mask, position_ids, attention_mask
                 )
             )
+            if loss_weights is not None:
+                loss_weights = get_tensor_on_this_cp_rank(loss_weights, 1, key_name="loss_weights")
 
         batch = {
             "tokens": tokens,
             "labels": labels,
+            'full_labels': full_labels,
             "attention_mask": attention_mask,
             "position_ids": position_ids,
             "loss_mask": loss_mask,
+            "loss_weights": loss_weights,
             "full_loss_mask": full_loss_mask,
             "square_averaging_weights": square_averaging_weights,
         }
+        if online_train_dspark:
+            batch["full_input_ids"] = full_input_ids
 
         # check all on gpu
         assert all([x.is_cuda for x in batch.values() if x is not None])
@@ -548,6 +813,13 @@ class PrepareDataForwardLLM(OnlineMtpSftMixin, PrepareDataForward):
         batch = batches[0]
         assert "local_cp_size" in batch
 
+        # 0. Lazy transfer: move tensors to GPU on demand (they may reside on
+        #    CPU to reduce peak memory when GBS is large).
+        dev = torch.cuda.current_device()
+        for k, v in batch.items():
+            if isinstance(v, torch.Tensor) and not v.is_cuda:
+                batch[k] = v.to(dev, non_blocking=True)
+
         # 1. get cp_group
         lcp = batch.get("local_cp_size")
         if lcp is not None:
@@ -567,7 +839,10 @@ class PrepareDataForwardLLM(OnlineMtpSftMixin, PrepareDataForward):
             index = get_thd_partitioned_indices(
                 cu_seqlens_for_partition, total_tokens, cp_size, cp_rank
             )
-            for key in ["tokens", "labels", "loss_mask", "position_ids"]:
+            cp_keys = ["tokens", "labels", "loss_mask", "position_ids"]
+            if "loss_weights" in batch:
+                cp_keys.append("loss_weights")
+            for key in cp_keys:
                 assert key in batch
                 batch[key] = batch[key].index_select(0, index)
 
@@ -583,6 +858,8 @@ class PrepareDataForwardLLM(OnlineMtpSftMixin, PrepareDataForward):
         batch["position_ids"] = batch["position_ids"].view(1, total_tokens_val).contiguous()
         batch["labels"] = batch["labels"].view(1, total_tokens_val).contiguous()
         batch["loss_mask"] = batch["loss_mask"].view(1, total_tokens_val).contiguous()
+        if "loss_weights" in batch:
+            batch["loss_weights"] = batch["loss_weights"].view(1, total_tokens_val).contiguous()
 
         cu_seqlens_padded = batch["cu_seqlens_padded"]
         max_seqlen = batch["max_seqlen"].item()
@@ -607,6 +884,9 @@ class PrepareDataForwardLLM(OnlineMtpSftMixin, PrepareDataForward):
             packed_seq_params=packed_seq_params,
         )
 
+        # Store cp_group in batch so the loss function can use it for CP reduction.
+        batch["cp_group"] = cp_group
+
         return batch, fwd_kwargs
 
     @override
@@ -629,16 +909,25 @@ class PrepareDataForwardLLM(OnlineMtpSftMixin, PrepareDataForward):
         teacher_logprobs_l = []
         rollout_logprobs_l = []
         sequence_lengths_l = []
-        stu_topk_logprobs_l = []
-        stu_topk_ids_l = []
+        prev_topk_logprobs_l = []
+        opd_topk_ids_l = []
         has_rollout_logprobs = "rollout_log_probs" in batches[0]
         has_ref_logprobs = "ref_logprobs" in batches[0]
-        has_topk = "stu_topk_logprobs" in batches[0] and "stu_topk_ids" in batches[0]
+        has_topk = "prev_topk_logprobs" in batches[0] and "opd_topk_ids" in batches[0]
 
         teacher_names = list(self.config.teachers.keys())
         is_single_teacher = len(teacher_names) == 1
         routing_field = getattr(self.config.ppo, "g_opd_teacher_routing_field", "teacher_type")
         for bi, batch in enumerate(batches):
+            current_seq_len = int(batch["sequence_lengths"].item())
+            assert current_seq_len <= seqlen, (
+                f"sample sequence length {current_seq_len} exceeds configured sequence length "
+                f"{seqlen}; overlong data must be truncated in the dataset"
+            )
+            assert batch["tokens"].shape[-1] <= seqlen, (
+                f"input sequence length {batch['tokens'].shape[-1]} exceeds configured "
+                f"sequence length {seqlen}; overlong data must be truncated in the dataset"
+            )
             tokens_l.append(
                 pad_or_truncate_last_dim(
                     batch['tokens'],
@@ -681,10 +970,10 @@ class PrepareDataForwardLLM(OnlineMtpSftMixin, PrepareDataForward):
                     pad_or_truncate_last_dim(batch['rollout_log_probs'], seqlen - 1, 0)
                 )
             if has_topk:
-                stu_topk_logprobs_l.append(
-                    pad_3d_seq_dim(batch['stu_topk_logprobs'], seqlen - 1, 0)
+                prev_topk_logprobs_l.append(
+                    pad_3d_seq_dim(batch['prev_topk_logprobs'], seqlen - 1, 0)
                 )
-                stu_topk_ids_l.append(pad_3d_seq_dim(batch['stu_topk_ids'], seqlen - 1, 0))
+                opd_topk_ids_l.append(pad_3d_seq_dim(batch['opd_topk_ids'], seqlen - 1, 0))
             sequence_lengths_l.append(batch['sequence_lengths'])
 
         tokens = torch.stack(tokens_l).cuda(non_blocking=non_blocking)
@@ -695,8 +984,8 @@ class PrepareDataForwardLLM(OnlineMtpSftMixin, PrepareDataForward):
         ref_logprobs = torch.stack(ref_logprobs_l) if has_ref_logprobs else teacher_logprobs
         rollout_log_probs = torch.stack(rollout_logprobs_l) if has_rollout_logprobs else None
         sequence_lengths = torch.stack(sequence_lengths_l)
-        stu_topk_logprobs = torch.stack(stu_topk_logprobs_l) if has_topk else None
-        stu_topk_ids = torch.stack(stu_topk_ids_l) if has_topk else None
+        prev_topk_logprobs = torch.stack(prev_topk_logprobs_l) if has_topk else None
+        opd_topk_ids = torch.stack(opd_topk_ids_l) if has_topk else None
 
         attention_mask, _, position_ids = get_ltor_masks_and_position_ids(
             data=tokens,
@@ -714,11 +1003,13 @@ class PrepareDataForwardLLM(OnlineMtpSftMixin, PrepareDataForward):
         )
 
         if dist.get_world_size(mpu.get_context_parallel_group()) > 1 and not ppo_pack_seq:
-            tokens = get_tensor_on_this_cp_rank(tokens, 1, key_name="tokens")
-            attention_mask = get_tensor_on_this_cp_rank(
-                attention_mask, 2, key_name="attention_mask"
+            # Use the arch-specific CP chunker (DSV4 overrides to contiguous
+            # non-zigzag) so this matches grpo_train and the engine-side CP
+            # all-gather. A hardcoded zigzag split here would be inconsistent
+            # with DSV4's contiguous gather and silently corrupt log-probs.
+            tokens, position_ids, attention_mask = self._rl_train_cp_chunk_data(
+                tokens, position_ids, attention_mask
             )
-            position_ids = get_tensor_on_this_cp_rank(position_ids, 1, key_name="position_ids")
 
         batch = {
             "tokens": tokens,
@@ -737,8 +1028,12 @@ class PrepareDataForwardLLM(OnlineMtpSftMixin, PrepareDataForward):
         if has_rollout_logprobs:
             batch["rollout_log_probs"] = rollout_log_probs
         if has_topk:
-            batch["prev_topk_logprobs"] = stu_topk_logprobs
-            batch["stu_topk_ids"] = stu_topk_ids
+            batch["prev_topk_logprobs"] = prev_topk_logprobs
+            batch["opd_topk_ids"] = opd_topk_ids
+        if "sample_mask" in batches[0]:
+            batch["sample_mask"] = torch.stack([_batch["sample_mask"] for _batch in batches])
+        if "entropy_aux_figures" in batches[0]:
+            batch["entropy_aux_figures"] = batches[0]["entropy_aux_figures"]
 
         required_keys = set()
         if mpu.get_pipeline_model_parallel_world_size() == 1:
@@ -761,7 +1056,9 @@ class PrepareDataForwardLLM(OnlineMtpSftMixin, PrepareDataForward):
                         "rollout_log_probs",
                         'target',
                         "prev_topk_logprobs",
-                        "stu_topk_ids",
+                        "opd_topk_ids",
+                        "sample_mask",
+                        "entropy_aux_figures",
                     )
                 )
                 # mtp requires positon_ids and labels
@@ -788,13 +1085,26 @@ class PrepareDataForwardLLM(OnlineMtpSftMixin, PrepareDataForward):
         )
         return batch, fwd_kwargs
 
+    def _sft_dyn_cp_sample_extras(
+        self,
+        orig_batch: Dict[str, Any],
+        pad_len: int,
+    ) -> Dict[str, Any]:
+        return {}
+
+    def _sft_dyn_cp_extra_pack_keys(self, batches: List[Dict[str, Any]]) -> List[str]:
+        return []
+
+    def _sft_dyn_cp_restore_packed_sample(self, sample: Dict[str, Any]) -> None:
+        return
+
     def sft_reroute_data_for_dynamic_cp(
         self,
         gbs_batches: List[Dict[str, Any]],
         pad_token_id: int,
         pad_with_random_token: bool = False,
         **kwargs,
-    ) -> Tuple[List[Dict[str, torch.Tensor]], int, float, float]:
+    ):
         dp_group = mpu.get_data_parallel_group()
         tp_group = mpu.get_tensor_model_parallel_group()
         dp_cp_group = mpu.get_data_parallel_group(with_context_parallel=True)
@@ -806,14 +1116,21 @@ class PrepareDataForwardLLM(OnlineMtpSftMixin, PrepareDataForward):
         cp_size = dp_cp_group.size() // dp_size
         total_dyn_cp_gpus = dp_cp_group.size()
 
-        dist_config = self.config.policy.dist_config
+        dist_config = self.role_config.dist_config
         scheduler_type = dist_config.dynamic_cp_scheduler_type
+        scheduler_max_seqlen = kwargs.get(
+            "max_seqlen_per_dp_cp_rank", dist_config.max_seqlen_per_dp_cp_rank
+        )
+        need_routing_info = kwargs.get("need_routing_info", False)
         if scheduler_type == "smart_padding":
             dp_cp_pad = 2 * cp_size
         else:
             dp_cp_pad = 2 * dp_cp_size if dp_cp_size > 1 else 1
         tp_pad = tp_size if tp_size > 1 else 1
-        pad_div = dp_cp_pad * tp_pad
+        pad_div = math.lcm(
+            dp_cp_pad * tp_pad,
+            int(kwargs.get("pad_to_multiple_of", 1)),
+        )
 
         # 1. Shift labels and build clean sample dicts with the keys expected
         # by reroute_samples_to_dcp_ranks_by_keys / build_packed_microbatches.
@@ -829,6 +1146,7 @@ class PrepareDataForwardLLM(OnlineMtpSftMixin, PrepareDataForward):
                 vocab_size,
                 pad_with_random_token,
             )
+            extras = self._sft_dyn_cp_sample_extras(batch, pad_len)
             gbs_batches[i] = dict(
                 tokens=tokens,
                 labels=labels,
@@ -838,12 +1156,15 @@ class PrepareDataForwardLLM(OnlineMtpSftMixin, PrepareDataForward):
                 ),
                 original_seq_len=torch.tensor([actual_len], dtype=torch.int32),
                 padded_seq_len=torch.tensor([tokens.shape[-1]], dtype=torch.int32),
+                **extras,
             )
 
         # 2. 根据调度器类型执行不同的调度和 packing 策略
+        extra_pack_keys = self._sft_dyn_cp_extra_pack_keys(gbs_batches)
         dev = torch.cuda.current_device()
-        packed_keys = ["tokens", "labels", "loss_mask", "position_ids"]
+        packed_keys = ["tokens", "labels", "loss_mask", "position_ids", *extra_pack_keys]
         cat_keys = []
+        routing_info = None
 
         if scheduler_type == "smart_padding":
             assert len(gbs_batches) % cp_size == 0, (
@@ -851,7 +1172,7 @@ class PrepareDataForwardLLM(OnlineMtpSftMixin, PrepareDataForward):
                 f"Adjust gbs or context_parallel_size."
             )
             new_samples, num_micro_batches, seqlen_sum, seqlen_sq_sum = (
-                sft_dyn_cp_schedule_smart_padding(
+                dyn_cp_schedule_smart_padding(
                     gbs_batches,
                     dp_group,
                     cp_size,
@@ -859,17 +1180,18 @@ class PrepareDataForwardLLM(OnlineMtpSftMixin, PrepareDataForward):
                     dev,
                     packed_keys,
                     cat_keys,
+                    max_seqlen_per_dp_cp_rank=scheduler_max_seqlen,
                 )
             )
         else:
             assert scheduler_type == "default"
             global_id_seqlens_keys = [
                 "tokens", "labels", "loss_mask", "position_ids", "original_seq_len",
-                "padded_seq_len"
+                "padded_seq_len", *extra_pack_keys
             ]
             dtype_map = {}
-            new_samples, num_micro_batches, seqlen_sum, seqlen_sq_sum = (
-                sft_dyn_cp_schedule_default(
+            new_samples, num_micro_batches, seqlen_sum, seqlen_sq_sum, routing_info = (
+                dyn_cp_schedule_default(
                     gbs_batches,
                     dp_group,
                     tp_group,
@@ -882,13 +1204,383 @@ class PrepareDataForwardLLM(OnlineMtpSftMixin, PrepareDataForward):
                     cat_keys,
                     global_id_seqlens_keys,
                     dtype_map,
+                    max_seqlen_per_dp_cp_rank=scheduler_max_seqlen,
+                    need_routing_info=need_routing_info,
                 )
             )
 
+        for sample in new_samples:
+            self._sft_dyn_cp_restore_packed_sample(sample)
+        if need_routing_info:
+            return new_samples, num_micro_batches, seqlen_sum, seqlen_sq_sum, routing_info
         return new_samples, num_micro_batches, seqlen_sum, seqlen_sq_sum
+
+    @override
+    def rl_reroute_data_for_dynamic_cp(
+        self,
+        gbs_batches: List[Dict[str, Any]],
+        pad_token_id: int,
+        pad_with_random_token: bool = False,
+        **kwargs,
+    ) -> Tuple[List[Dict[str, torch.Tensor]], int, float, float, Dict[str, Any]]:
+        dp_group = mpu.get_data_parallel_group()
+        tp_group = mpu.get_tensor_model_parallel_group()
+        dp_cp_group = mpu.get_data_parallel_group(with_context_parallel=True)
+
+        dp_cp_size = dp_cp_group.size()
+        tp_size = tp_group.size()
+        dp_cp_pad = 2 * dp_cp_size if dp_cp_size > 1 else 1
+        tp_pad = tp_size if tp_size > 1 else 1
+        pad_div = math.lcm(
+            dp_cp_pad * tp_pad,
+            int(kwargs.get("pad_to_multiple_of", 1)),
+        )
+
+        dp_size = dp_group.size()
+        cp_size = dp_cp_group.size() // dp_size
+
+        dist_config = self.role_config.dist_config
+        scheduler_max_seqlen = kwargs.get(
+            "max_seqlen_per_dp_cp_rank", dist_config.max_seqlen_per_dp_cp_rank
+        )
+
+        first = gbs_batches[0]
+        global_retention_ratio = first.get("global_retention_ratio")
+        entropy_aux_figures = first.get("entropy_aux_figures")
+
+        # (src_key, dst_key) — keys present in the input batch that should be
+        # padded to (seq_len - 1) and included in the rerouted sample / packing.
+        _optional_rl_keys = [
+            ("mask", "loss_mask"),
+            ("advantages", "advantages"),
+            ("logprobs", "prev_log_probs"),
+            ("ref_logprobs", "ref_log_probs"),
+            ("rollout_log_probs", "rollout_log_probs"),
+            ("prev_per_token_entropy", "prev_per_token_entropy"),
+            ("token_weights", "token_weights"),
+        ]
+        # OPD teacher logprobs: detect teacher_logprobs_* keys and unify.
+        teacher_logprobs_keys = [k for k in first if k.startswith("teacher_logprobs_")]
+        if teacher_logprobs_keys:
+            _opd_teacher_names = [k[len("teacher_logprobs_"):] for k in teacher_logprobs_keys]
+            _opd_single_teacher = len(_opd_teacher_names) == 1
+            _opd_routing_field = "teacher_type"
+        else:
+            _opd_teacher_names = None
+
+        rl_key_map = [(src, dst) for src, dst in _optional_rl_keys if src in first]
+        has_sample_mask = first.get("sample_mask") is not None
+        has_routed_experts = first.get("routed_experts") is not None
+
+        # Shift each sample before packing (input = tokens[:-1], target =
+        # tokens[1:]); a post-pack roll(-1) would leak labels across sub-sequence
+        # boundaries. RL per-token fields are already (seq_len - 1) long.
+        for i, batch in enumerate(gbs_batches):
+            tokens = batch["tokens"]
+            shifted_tokens = tokens[:-1]
+            shifted_labels = tokens[1:]
+            actual_len = shifted_tokens.shape[-1]
+            pad_len = _round_up(actual_len, pad_div)
+            prompt_len = metadata_scalar(batch, "prompt_lengths")
+            sequence_len = metadata_scalar(batch, "sequence_lengths")
+            response_start, response_len = compute_dyn_cp_response_span(
+                prompt_len=prompt_len,
+                sequence_len=sequence_len,
+                actual_len=actual_len,
+                # Optional: logprob-only reroute runs before create_response_mask.
+                response_mask=batch.get("mask"),
+            )
+            sample = dict(
+                tokens=pad_or_truncate_last_dim(shifted_tokens, pad_len, pad_token_id),
+                labels=pad_or_truncate_last_dim(shifted_labels, pad_len, 0),
+                position_ids=torch.arange(pad_len, dtype=torch.int64, device=tokens.device),
+                original_seq_len=torch.tensor([actual_len], dtype=torch.int32),
+                padded_seq_len=torch.tensor([pad_len], dtype=torch.int32),
+                dyn_cp_response_start=torch.tensor([response_start], dtype=torch.int32),
+                dyn_cp_response_length=torch.tensor([response_len], dtype=torch.int32),
+            )
+            for src_key, dst_key in rl_key_map:
+                value = batch[src_key]
+                if src_key == "token_weights" and value.numel() == 1:
+                    value = value.reshape(1).expand(actual_len)
+                sample[dst_key] = pad_or_truncate_last_dim(value, pad_len, 0).to(torch.float32)
+            if _opd_teacher_names is not None:
+                if _opd_single_teacher:
+                    tname = _opd_teacher_names[0]
+                else:
+                    tname = batch[_opd_routing_field]
+                sample["teacher_log_probs"] = pad_or_truncate_last_dim(
+                    batch[f"teacher_logprobs_{tname}"], pad_len, 0
+                ).to(torch.float32)
+                if "ref_log_probs" not in sample:
+                    sample["ref_log_probs"] = sample["teacher_log_probs"].clone()
+            if has_sample_mask:
+                sm = batch["sample_mask"]
+                if sm.dim() == 0:
+                    sm = sm.unsqueeze(0)
+                sm = sm.expand(actual_len).to(torch.float32).contiguous()
+                sample["sample_mask"] = pad_or_truncate_last_dim(sm, pad_len, 0)
+            if has_routed_experts:
+                routed_experts = batch["routed_experts"]
+                assert routed_experts.ndim == 3
+                assert routed_experts.shape[0] == actual_len + 1
+                routed_experts = routed_experts[:-1]
+                route_index = torch.arange(
+                    pad_len,
+                    device=routed_experts.device,
+                ) % actual_len
+                padded_routes = routed_experts[route_index]
+                sample["routed_experts"] = padded_routes.reshape(-1)
+                sample["routed_experts_shape"] = torch.tensor(
+                    [routed_experts.shape[1], routed_experts.shape[2]],
+                    dtype=torch.int32,
+                    device=routed_experts.device,
+                )
+            gbs_batches[i] = sample
+
+        # Schedule and pack with default dynamic CP scheduler.
+        dev = torch.cuda.current_device()
+        packed_keys = [
+            "tokens",
+            "labels",
+            "position_ids",
+            "dyn_cp_response_start",
+            "dyn_cp_response_length",
+        ]
+        packed_keys.extend(dst for _, dst in rl_key_map)
+        if _opd_teacher_names is not None:
+            packed_keys.append("teacher_log_probs")
+            if "ref_log_probs" not in packed_keys:
+                packed_keys.append("ref_log_probs")
+        if has_sample_mask:
+            packed_keys.append("sample_mask")
+        cat_keys = []
+        if has_routed_experts:
+            packed_keys.append("routed_experts")
+            cat_keys.append("routed_experts_shape")
+
+        global_id_seqlens_keys = (packed_keys + cat_keys + ["original_seq_len", "padded_seq_len"])
+        need_routing_info = kwargs.get("need_routing_info", True)
+        new_samples, num_micro_batches, seqlen_sum, seqlen_sq_sum, routing_info = (
+            dyn_cp_schedule_default(
+                gbs_batches,
+                dp_group,
+                tp_group,
+                dp_cp_group,
+                cp_size,
+                dp_size,
+                dist_config,
+                dev,
+                packed_keys=packed_keys,
+                cat_keys=cat_keys,
+                global_id_seqlens_keys=global_id_seqlens_keys,
+                dtype_map={},
+                max_seqlen_per_dp_cp_rank=scheduler_max_seqlen,
+                need_routing_info=need_routing_info,
+            )
+        )
+
+        if global_retention_ratio is not None:
+            for sample in new_samples:
+                sample["global_retention_ratio"] = global_retention_ratio
+        if entropy_aux_figures is not None:
+            for sample in new_samples:
+                sample["entropy_aux_figures"] = entropy_aux_figures
+
+        return new_samples, num_micro_batches, seqlen_sum, seqlen_sq_sum, routing_info
+
+    @override
+    def grpo_train_with_dynamic_cp(
+        self,
+        batches: List[Dict[str, Any]],
+        seqlen: int,
+        pad_token_id: int,
+        ppo_pack_seq: bool,
+        pad_with_random_token: bool = False,
+        **kwargs,
+    ) -> Tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor]]:
+        assert len(batches) == 1, "grpo_train_with_dynamic_cp only supports one batch"
+        batch = batches[0]
+        # restore to gpu before forward.
+        for k, v in list(batch.items()):
+            if isinstance(v, torch.Tensor) and not v.is_cuda:
+                batch[k] = v.cuda(non_blocking=True)
+        assert "local_cp_size" in batch
+
+        lcp = batch.get("local_cp_size")
+        if lcp is not None:
+            lcp_val = lcp.item() if isinstance(lcp, torch.Tensor) else int(lcp)
+            cp_group = parallel_state.get_dynamic_data_context_parallel_groups(group_size=lcp_val)
+        else:
+            cp_group = parallel_state.get_context_parallel_group()
+
+        # Only model inputs are CP-sharded.  The rollout/loss tensors remain
+        # replicated in this dynamic-CP subgroup, matching verl's path where
+        # only gradient-bearing model outputs require reconstruction.
+        cp_split_keys = ["tokens", "labels", "position_ids"]
+        rollout_token_keys = [
+            key for key in (
+                "advantages",
+                "prev_log_probs",
+                "ref_log_probs",
+                "rollout_log_probs",
+                "teacher_log_probs",
+                "prev_per_token_entropy",
+                "sample_mask",
+                "loss_mask",
+                "token_weights",
+            ) if key in batch
+        ]
+
+        cp_size = cp_group.size()
+        total_tokens = batch["tokens"].size(0)
+        if cp_size > 1:
+            cp_rank = cp_group.rank()
+            # Pass cu_seqlens_padded as cu_seqlens to work around a TE bug in
+            # thd_get_partitioned_indices.
+            index = get_thd_partitioned_indices(
+                batch["cu_seqlens_padded"], total_tokens, cp_size, cp_rank
+            )
+            for key in cp_split_keys:
+                batch[key] = batch[key].index_select(0, index)
+
+        tp_size = parallel_state.get_tensor_model_parallel_group().size()
+        assert batch["tokens"].size(0) % tp_size == 0, (
+            f"post-CP tokens ({batch['tokens'].size(0)}) not aligned to tp_size={tp_size}"
+        )
+
+        cp_tokens = batch["tokens"].size(0)
+        for key in cp_split_keys:
+            batch[key] = batch[key].view(1, cp_tokens).contiguous()
+        for key in rollout_token_keys:
+            if batch[key].numel() != total_tokens:
+                raise ValueError(
+                    f"dynamic-CP rollout tensor {key!r} has {batch[key].numel()} values, "
+                    f"expected {total_tokens}"
+                )
+            batch[key] = batch[key].view(1, total_tokens).contiguous()
+
+        cu_seqlens_padded = batch["cu_seqlens_padded"]
+        max_seqlen = batch["max_seqlen"].item()
+        local_cp_size = batch["local_cp_size"].item()
+        packed_seq_params = PackedSeqParams(
+            qkv_format="thd",
+            cu_seqlens_q=cu_seqlens_padded,
+            cu_seqlens_kv=cu_seqlens_padded,
+            cu_seqlens_q_padded=cu_seqlens_padded,
+            cu_seqlens_kv_padded=cu_seqlens_padded,
+            max_seqlen_q=max_seqlen,
+            max_seqlen_kv=max_seqlen,
+            local_cp_size=local_cp_size,
+            cp_group=cp_group,
+        )
+
+        if "loss_mask" in batch:
+            batch["mask"] = batch.pop("loss_mask")
+        batch["target"] = batch.pop("labels")
+        if batch.get("global_retention_ratio") is not None:
+            batch["global_retention_ratio"] = batch["global_retention_ratio"].cuda()
+
+        fwd_kwargs = dict(
+            input_ids=batch["tokens"],
+            position_ids=batch["position_ids"],
+            attention_mask=None,
+            labels=None,
+            packed_seq_params=packed_seq_params,
+        )
+        return batch, fwd_kwargs
+
+    @override
+    def opd_train_with_dynamic_cp(
+        self,
+        batches: List[Dict[str, Any]],
+        seqlen: int,
+        pad_token_id: int,
+        ppo_pack_seq: bool,
+        pad_with_random_token: bool = False,
+        **kwargs,
+    ) -> Tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor]]:
+        assert "teacher_log_probs" in batches[0], (
+            "OPD dynamic CP requires teacher_log_probs in packed batch"
+        )
+        return self.grpo_train_with_dynamic_cp(
+            batches, seqlen, pad_token_id, ppo_pack_seq, pad_with_random_token, **kwargs
+        )
 
 
 class OffPoilicyDistillPrepareDataForwardLLM(PrepareDataForwardLLM):
+    @override
+    def _sft_dyn_cp_sample_extras(
+        self,
+        orig_batch: Dict[str, Any],
+        pad_len: int,
+    ) -> Dict[str, Any]:
+        hidden = orig_batch.get("teacher_hidden_states")
+        if hidden is None or not mpu.is_pipeline_last_stage():
+            return {}
+        return {
+            "teacher_hidden_states": flatten_teacher_hidden_for_sft_pack(hidden, pad_len),
+        }
+
+    @override
+    def _sft_dyn_cp_extra_pack_keys(self, batches: List[Dict[str, Any]]) -> List[str]:
+        if not mpu.is_pipeline_last_stage():
+            return []
+        has_hidden = any(b.get("teacher_hidden_states") is not None for b in batches)
+        if not has_hidden:
+            return []
+        assert all(b.get("teacher_hidden_states") is not None for b in batches
+                  ), ("teacher_hidden_states must be present on every last-PP sample when packing")
+        return ["teacher_hidden_states"]
+
+    @override
+    def _sft_dyn_cp_restore_packed_sample(self, sample: Dict[str, Any]) -> None:
+        restore_packed_teacher_hidden(sample)
+
+    @override
+    def sft_train_with_dynamic_cp(
+        self,
+        batches: List[Dict[str, Any]],
+        seq_len: int,
+        pad_token_id: int,
+        comput_attn_mask: bool = True,
+        pad_with_random_token: bool = False,
+        **kwargs,
+    ) -> Tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor]]:
+        input_teacher_hidden_states = kwargs.get("input_teacher_hidden_states", False)
+        batch, fwd_kwargs = super().sft_train_with_dynamic_cp(
+            batches,
+            seq_len,
+            pad_token_id,
+            comput_attn_mask=comput_attn_mask,
+            pad_with_random_token=pad_with_random_token,
+            **kwargs,
+        )
+        if not input_teacher_hidden_states:
+            return batch, fwd_kwargs
+        if not mpu.is_pipeline_last_stage():
+            batch["teacher_hidden_states"] = None
+            return batch, fwd_kwargs
+
+        hidden = batch["teacher_hidden_states"]
+        total_tokens = int(batch["cu_seqlens_padded"][-1].item())
+        assert hidden.ndim == 2, f"teacher hidden must be [S, H], got {tuple(hidden.shape)}"
+        cp_group = batch["cp_group"]
+        cp_size = cp_group.size()
+        if cp_size > 1:
+            # LLM slices tokens with labels; recompute the same THD index.
+            cp_rank = cp_group.rank()
+            index = get_thd_partitioned_indices(
+                batch["cu_seqlens_padded"], total_tokens, cp_size, cp_rank
+            )
+            hidden = hidden.index_select(0, index)
+        seq_cp = int(batch["labels"].size(-1))
+        assert hidden.shape[0] == seq_cp, (
+            f"teacher hidden CP shard {hidden.shape[0]} != labels {seq_cp}"
+        )
+        batch["teacher_hidden_states"] = hidden.view(1, seq_cp, -1).contiguous()
+        return batch, fwd_kwargs
+
     @override
     def sft_train(
         self,
@@ -899,28 +1591,41 @@ class OffPoilicyDistillPrepareDataForwardLLM(PrepareDataForwardLLM):
         pad_with_random_token: bool = False,
         **kwargs,
     ):
-        assert "input_teacher_logits" in kwargs, f"{kwargs=}"
-        input_teacher_logits = kwargs["input_teacher_logits"]
+        assert "input_teacher_hidden_states" in kwargs, f"{kwargs=}"
+        input_teacher_hidden_states = kwargs["input_teacher_hidden_states"]
         vocab_size = kwargs.get("vocab_size", 0)
         seq_len_shard_by_cp = seq_len // mpu.get_context_parallel_world_size()
 
         token_list = []
         label_list = []
-        teacher_logits_list = []
+        teacher_outputs_list = []
         kl_alpha_mask = []
         for i, batch in enumerate(batches):
             assert batch["tokens"].ndim == 1, f"batch['tokens'].ndim={batch['tokens'].ndim}"
-            teacher_logits = None
-            if input_teacher_logits and mpu.is_pipeline_last_stage():
-                teacher_logits = batch["teacher_logits"]
+            teacher_output = None
+            if input_teacher_hidden_states and mpu.is_pipeline_last_stage():
+                teacher_output = batch["teacher_hidden_states"]
                 assert seq_len % mpu.get_context_parallel_world_size(
                 ) == 0, f"{seq_len=} {mpu.get_context_parallel_world_size()=}"
-                assert teacher_logits.ndim == 2, f"teacher_logits.ndim={teacher_logits.ndim}"
-                assert seq_len_shard_by_cp == teacher_logits.shape[
-                    0], f"{seq_len_shard_by_cp=} != {teacher_logits.shape[0]}"
-                # teacher 计算 logits 的时候就已经 pad 过了，而且是按照相同 tp 和 cp 拆分，所以不需要额外做 pad 或者cp 拆分这些
-                # teacher_logits 本身是 pin_memory 的，所以直接 non_blocking = True 转 gpu 上速度最快
-                teacher_logits_list.append(teacher_logits.cuda(non_blocking=True))
+                assert teacher_output.ndim == 2
+                if teacher_output.shape[0] < seq_len:
+                    teacher_output = torch.cat(
+                        (
+                            teacher_output,
+                            teacher_output.new_zeros(
+                                seq_len - teacher_output.shape[0],
+                                teacher_output.shape[1],
+                            ),
+                        ),
+                        dim=0,
+                    )
+                else:
+                    teacher_output = teacher_output[:seq_len]
+                teacher_output = get_tensor_on_this_cp_rank(teacher_output, seq_dim=0)
+                assert seq_len_shard_by_cp == teacher_output.shape[0], (
+                    f"{seq_len_shard_by_cp=} != {teacher_output.shape[0]}"
+                )
+                teacher_outputs_list.append(teacher_output.cuda(non_blocking=True))
 
             token, label, _ = self._prepare_tokens_and_labels(
                 batch["tokens"],
@@ -939,11 +1644,11 @@ class OffPoilicyDistillPrepareDataForwardLLM(PrepareDataForwardLLM):
         labels = torch.stack(label_list).view(len(token_list), -1).cuda(non_blocking=True)
         kl_alpha_mask = torch.tensor(kl_alpha_mask, device=tokens.device, dtype=torch.float32)
         batch_size = tokens.shape[0]
-        teacher_logits = None
-        if input_teacher_logits and mpu.is_pipeline_last_stage():
-            teacher_logits = torch.stack(teacher_logits_list)
-            teacher_logits = teacher_logits.view(batch_size, seq_len_shard_by_cp, -1)
-            assert teacher_logits.ndim == 3, f"{teacher_logits.ndim=}"
+        teacher_output = None
+        if input_teacher_hidden_states and mpu.is_pipeline_last_stage():
+            teacher_output = torch.stack(teacher_outputs_list)
+            teacher_output = teacher_output.view(batch_size, seq_len_shard_by_cp, -1)
+            assert teacher_output.ndim == 3
 
         attention_mask, loss_mask, position_ids = get_ltor_masks_and_position_ids(
             labels, -100, False, False, True, compute_attention_mask=comput_attn_mask
@@ -979,12 +1684,11 @@ class OffPoilicyDistillPrepareDataForwardLLM(PrepareDataForwardLLM):
         self._maybe_set_mtp_sft_fwd_kwargs(fwd_kwargs, batch["labels"], batch["loss_mask"])
 
         batch["kl_alpha_mask"] = kl_alpha_mask
-        if input_teacher_logits:
+        if input_teacher_hidden_states:
             if mpu.is_pipeline_last_stage():
-                assert teacher_logits.ndim == 3, f"teacher_logits.ndim={teacher_logits.ndim}"
-                batch["teacher_logits"] = teacher_logits
+                batch["teacher_hidden_states"] = teacher_output
             else:
-                batch["teacher_logits"] = None
+                batch["teacher_hidden_states"] = None
         return batch, fwd_kwargs
 
 
@@ -999,17 +1703,38 @@ class DpoPrepareDataForwardLLM(PrepareDataForwardLLM):
         pad_with_random_token: bool = False,
         **kwargs,
     ) -> Tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor]]:
+        """DPO prepare: inject ref_logprobs and keep unchunked full tokens.
+
+        Base ``PrepareDataForwardLLM.sft_train`` pops ``tokens`` into
+        ``input_ids`` (and CP-chunks them when CP>1). ``dpo_loss_func`` needs
+        the full-sequence unshifted target for ``from_parallel_logits_to_logprobs``,
+        so rebuild it here without changing the SFT base path.
+        """
+        vocab_size = kwargs.get("vocab_size", 0)
         ref_logps_l = []
-        for batch in batches:
-            assert "ref_logprobs" in batch, f"{batch=}"
-            ref_logps = pad_or_truncate_last_dim(batch["ref_logprobs"], seq_len - 1, 0)
+        token_list = []
+        for sample in batches:
+            assert "ref_logprobs" in sample, f"{sample=}"
+            ref_logps = pad_or_truncate_last_dim(sample["ref_logprobs"], seq_len - 1, 0)
             ref_logps_l.append(ref_logps)
+            token, _, _ = self._prepare_tokens_and_labels(
+                sample["tokens"],
+                sample["labels"],
+                seq_len,
+                pad_token_id,
+                vocab_size,
+                pad_with_random_token,
+            )
+            token_list.append(token)
 
         non_blocking = True
         ref_logprobs = torch.stack(ref_logps_l).view(len(ref_logps_l),
                                                      -1).cuda(non_blocking=non_blocking)
+        full_tokens = torch.stack(token_list).view(len(token_list),
+                                                   -1).cuda(non_blocking=non_blocking)
         batch, fwd_kwargs = super(DpoPrepareDataForwardLLM, self).sft_train(
             batches, seq_len, pad_token_id, comput_attn_mask, pad_with_random_token, **kwargs
         )
         batch["ref_logprobs"] = ref_logprobs
+        batch["full_tokens"] = full_tokens
         return batch, fwd_kwargs

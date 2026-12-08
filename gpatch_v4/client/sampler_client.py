@@ -12,21 +12,17 @@ from typing_extensions import override
 from megatron.core import mpu
 
 from gpatch_v4.client.base_client import BaseClientAbc, SamplerClientMixin
-from gpatch_v4.client.mixin import (
-    TestFuncMixin,
-    UpdateWeightDistributedMixin,
-    UpdateWeightIpcMixin,
-)
+from gpatch_v4.client.mixin import TestFuncMixin, UpdateWeightMixin
 from gpatch_v4.configs.config import RlConfig
 from gpatch_v4.core.parallel_state import cpu_barrier
 from gpatch_v4.utils import log, logging_rank0, perf_time
+from gpatch_v4.utils.placement import is_partial_colocated, use_ipc_weight_update
 
 
 class SamplerClient(
     BaseClientAbc,
     SamplerClientMixin,
-    UpdateWeightIpcMixin,
-    UpdateWeightDistributedMixin,
+    UpdateWeightMixin,
     TestFuncMixin,
 ):
     """Client for communicating with sampler inference engines.
@@ -114,7 +110,7 @@ class SamplerClient(
 
         self.infer_backend = getattr(self.config.sampler, "backend", "sglang")
         self.skip_init_ipc_meta = skip_init_ipc_meta
-        self._use_ipc_weight_update = self.config.placement_type != "disaggregated"
+        self._use_ipc_weight_update = use_ipc_weight_update(self.config)
         if self._use_ipc_weight_update and not self.skip_init_ipc_meta:
             self.build_update_from_tensor_meta()
         log(
@@ -147,6 +143,9 @@ class SamplerClient(
         first_dist_config = sampler_config.infer_engine_configs[0].dist_config
         first_sampler_mp_size = first_dist_config.tensor_model_parallel_size * first_dist_config.pipeline_model_parallel_size
         num_clusters, _, _ = self.get_engine_info(first_dist_config)
+        self._ipc_gather_dst_rank = None
+        self._ipc_gather_group = None
+        self._ipc_target = None
 
         for idx in range(num_clusters):
             start_rank = idx * first_sampler_mp_size
@@ -161,6 +160,10 @@ class SamplerClient(
                 self._ipc_gather_group = new_group
                 self._ipc_target = idx
 
+        assert is_partial_colocated(self.config) or self._ipc_gather_group is not None, (
+            "IPC weight update rank did not map to any sampler gather group"
+        )
+
     async def generate(
         self,
         sampler_idx: int,
@@ -170,6 +173,7 @@ class SamplerClient(
         repeat_n: int,
         load_aware: bool = False,
         busy_sleep_s: float = 10.0,
+        is_eval: bool = False,
     ) -> Dict[str, List[Any]]:
         """Send a generation request to the sampler.
 
@@ -189,6 +193,8 @@ class SamplerClient(
         busy_sleep_s : float
             Seconds to sleep when all clusters are busy (only used when
             ``load_aware=True``).
+        is_eval : bool
+            When True, sampler uses ``eval_*`` sampling overrides if set.
 
         Returns
         -------
@@ -231,6 +237,7 @@ class SamplerClient(
             'sample_idx': sidx,
             'sampling_repeat': repeat_n,
             'batched_data': batched_data,
+            'is_eval': is_eval,
         }
         fut = self.rpc_client_lst[sampler_idx].call(target_ep, 'generate', req_dict)
         resp = await fut
@@ -279,9 +286,9 @@ class SamplerClient(
         """Wake up the sampler (if colocated) and push updated model weights.
 
         * colocated (``placement_type != "disaggregated"``) →
-          :meth:`UpdateWeightIpcMixin.update_weights_by_ipc_handle`
+          :meth:`UpdateWeightMixin.update_weights_by_ipc_handle`
         * disaggregated →
-          :meth:`UpdateWeightDistributedMixin.update_weights_by_distributed`
+          :meth:`UpdateWeightMixin.update_weights_by_distributed`
 
         Parameters
         ----------
@@ -304,9 +311,23 @@ class SamplerClient(
         if self._use_ipc_weight_update:
             resp = await self.update_weights_by_ipc_handle(sampler_idx, model_engine, replace_zeros)
         else:
+            if self.infer_backend == "sglang":
+                await self._release_kv_cache_for_distributed_update(sampler_idx)
+                cpu_barrier()
             resp = self.update_weights_by_distributed(sampler_idx, model_engine, replace_zeros)
+            if self.infer_backend == "sglang":
+                await self._resume_kv_cache_after_distributed_update(sampler_idx)
+                cpu_barrier()
 
         return resp
+
+    async def _release_kv_cache_for_distributed_update(self, sampler_idx):
+        if self._is_rpc_leader():
+            await self._batch_rpc_call(sampler_idx, "release_kv_cache_for_weight_update", {})
+
+    async def _resume_kv_cache_after_distributed_update(self, sampler_idx):
+        if self._is_rpc_leader():
+            await self._batch_rpc_call(sampler_idx, "resume_kv_cache_after_weight_update", {})
 
     async def infer_engine_flush_cache(self, sampler_idx):
         """Flush the inference engine KV cache.
@@ -317,6 +338,18 @@ class SamplerClient(
         """
         if self._is_rpc_leader():
             await self._batch_rpc_call(sampler_idx, 'flush_cache', {})
+
+    async def abort_all(self, sampler_idx: int = 0):
+        """Abort all in-flight generation requests on every cluster of a sampler.
+
+        Parameters
+        ----------
+        sampler_idx : int, optional
+            Sampler index (defaults to 0; current code only supports a
+            single homogeneous sampler).
+        """
+        if self._is_rpc_leader():
+            await self._batch_rpc_call(sampler_idx, 'abort_all_requests', {})
 
     async def get_all_loads(self, sampler_idx: int = 0) -> List[Dict[str, Any]]:
         """Query sglang load metrics from all clusters in parallel.
@@ -352,6 +385,7 @@ class SamplerClient(
         repeat_n: int,
         load_aware: bool = False,
         busy_sleep_s: float = 10.0,
+        is_eval: bool = False,
     ):
         """Send a generation request without awaiting the result.
 
@@ -373,6 +407,8 @@ class SamplerClient(
         busy_sleep_s : float
             Seconds to sleep when all clusters are busy (only used when
             ``load_aware=True``).
+        is_eval : bool
+            When True, sampler uses ``eval_*`` sampling overrides if set.
 
         Returns
         -------
@@ -413,6 +449,7 @@ class SamplerClient(
             'sample_idx': sidx,
             'sampling_repeat': repeat_n,
             'batched_data': batched_data,
+            'is_eval': is_eval,
         }
         return self.rpc_client_lst[sampler_idx].fire(target_ep, 'generate', req_dict)
 

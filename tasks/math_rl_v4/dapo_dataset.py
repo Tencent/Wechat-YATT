@@ -15,6 +15,7 @@ import glob
 import os
 from typing import Any, Dict
 
+import numpy as np
 import torch
 from datasets import load_dataset
 from torch.utils.data import DataLoader
@@ -22,16 +23,18 @@ from torch.utils.data.distributed import DistributedSampler
 from transformers import AutoTokenizer
 
 from gpatch_v4.configs.config import RlConfig
+from gpatch_v4.utils.e2h_sampler import E2HTaskSampler, remap_levels
 from gpatch_v4.utils.resumable_distributed_sampler import ResumableDistributedSampler
 
 
-def _load_dataset_auto(data_dir: str, split: str):
-    """Auto-detect file format (jsonl or parquet) and load via HF datasets.
+def _load_dataset_auto(data_path: str, split: str):
+    """Load a jsonl/parquet file or a directory containing either format.
 
     Parameters
     ----------
-    data_dir : str
-        Directory containing either ``*.jsonl`` or ``*.parquet`` files.
+    data_path : str
+        A ``.jsonl`` / ``.parquet`` file, or a directory containing either
+        ``*.jsonl`` or ``*.parquet`` files.
     split : str
         Dataset split name (used as the HF datasets split label).
 
@@ -44,8 +47,16 @@ def _load_dataset_auto(data_dir: str, split: str):
     AssertionError
         If no supported files are found in ``data_dir``.
     """
-    jsonl_files = glob.glob(os.path.join(data_dir, "*.jsonl"))
-    parquet_files = glob.glob(os.path.join(data_dir, "*.parquet"))
+    if os.path.isfile(data_path):
+        if data_path.endswith(".jsonl"):
+            jsonl_files, parquet_files = [data_path], []
+        elif data_path.endswith(".parquet"):
+            jsonl_files, parquet_files = [], [data_path]
+        else:
+            raise AssertionError(f"unsupported dataset file format: {data_path}")
+    else:
+        jsonl_files = glob.glob(os.path.join(data_path, "*.jsonl"))
+        parquet_files = glob.glob(os.path.join(data_path, "*.parquet"))
 
     if jsonl_files:
         return load_dataset("json", data_files={split: jsonl_files}, split=split)
@@ -53,7 +64,7 @@ def _load_dataset_auto(data_dir: str, split: str):
         return load_dataset("parquet", data_files={split: parquet_files}, split=split)
     else:
         raise AssertionError(
-            f"no *.jsonl or *.parquet files found in {data_dir}. "
+            f"no *.jsonl or *.parquet files found at {data_path}. "
             f"Download DAPO-Math-17K and place files there."
         )
 
@@ -105,17 +116,41 @@ class DapoMathDataset(torch.utils.data.Dataset):
             raise ValueError(f"unknown split: {split}")
 
         self.dataset = _load_dataset_auto(data_dir, split)
+        self.level_ids = None
+        self._maybe_build_level_ids(split)
+
+    def _maybe_build_level_ids(self, split: str) -> None:
+        e2h = self.config.data.e2h
+        if not e2h.enable or split != "train":
+            return
+        key = e2h.level_key
+        if key not in self.dataset.column_names:
+            raise ValueError(
+                f"data.e2h.enable=True but column {key!r} is missing; "
+                f"columns={self.dataset.column_names}"
+            )
+        mapped, _unique_raw = remap_levels(np.asarray(self.dataset[key]))
+        self.level_ids = mapped
 
     def __len__(self) -> int:
         return len(self.dataset)
 
     def __getitem__(self, idx: int) -> Dict[str, Any]:
         example = self.dataset[idx]
-        assert "prompt" in example, f"missing 'prompt' field at idx={idx}"
-        assert "label" in example, f"missing 'label' field at idx={idx}"
-
-        question = example["prompt"]
-        target = str(example["label"])
+        if "prompt" in example and "label" in example:
+            question = example["prompt"]
+            target = str(example["label"])
+        elif "problem" in example and "answer" in example:
+            # HuggingFaceH4/aime_2024 stores a plain problem string instead
+            # of a chat message list. Convert it to the DAPO chat format.
+            question = [{"role": "user", "content": example["problem"]}]
+            target = str(example["answer"])
+        else:
+            raise AssertionError(
+                "expected either DAPO fields ('prompt', 'label') or "
+                "AIME fields ('problem', 'answer') at "
+                f"idx={idx}, got {sorted(example)}"
+            )
 
         prompt, _ = self._apply_chat_template(question)
         input_ids, prompt_len = tokenize_text(
@@ -132,11 +167,14 @@ class DapoMathDataset(torch.utils.data.Dataset):
         except (ValueError, TypeError):
             gt_label = target
 
-        return {
+        sample = {
             "input_ids": input_ids,
             "prompt_len": prompt_len,
             "gt_label": gt_label,
         }
+        if self.level_ids is not None:
+            sample["level"] = int(self.level_ids[idx])
+        return sample
 
     def get_features(self) -> list:
         return self.dataset.column_names
@@ -173,11 +211,15 @@ def collate_fn(examples):
             # String labels are kept as-is; collation stores them in a list.
             gt_label.append(label)
 
-    return {
+    batched = {
         "prompt_token_ids": prompt_token_ids,
         "prompt_lens": prompt_lens,
         "gt_label": gt_label,
     }
+    if "level" in examples[0]:
+        batched["level"] = [example["level"] for example in examples]
+        batched["cache_keys"] = ["level"]
+    return batched
 
 
 def get_dataset_and_dataloader(
@@ -189,14 +231,36 @@ def get_dataset_and_dataloader(
 ):
     train_dataset = DapoMathDataset(config=config, tokenizer=tokenizer, split="train")
 
-    train_sampler = ResumableDistributedSampler(
-        train_dataset,
-        rank=dp_rank,
-        num_replicas=dp_size,
-        shuffle=True,
-        seed=config.data.sampler_seed,
-        drop_last=True,
-    )
+    e2h = config.data.e2h
+    if e2h.enable:
+        if train_dataset.level_ids is None:
+            raise ValueError("data.e2h.enable=True but train dataset has no level_ids")
+        train_sampler = E2HTaskSampler(
+            levels=train_dataset.level_ids,
+            rollout_gbs=config.training.rollout_gbs,
+            rollout_mbs=config.training.rollout_mbs,
+            dp_rank=dp_rank,
+            dp_size=dp_size,
+            seed=config.data.sampler_seed,
+            num_epochs=config.training.num_train_epoches,
+            curriculum_schedule=e2h.curriculum_schedule,
+            mu_exp=e2h.mu_exp,
+            mu_end=e2h.mu_end,
+            hard_end_prob=e2h.hard_end_prob,
+            sigma=e2h.sigma,
+            min_prob=e2h.min_prob,
+            epoch_from_hard_cover=e2h.set_total_ppo_step_from_hard_cover,
+            total_ppo_step=config.training.total_ppo_step,
+        )
+    else:
+        train_sampler = ResumableDistributedSampler(
+            train_dataset,
+            rank=dp_rank,
+            num_replicas=dp_size,
+            shuffle=config.data.shuffle,
+            seed=config.data.sampler_seed,
+            drop_last=True,
+        )
     if meta_info is not None and "resume_step" in meta_info:
         resume_step = meta_info["resume_step"]
         rollout_gas = config.training.rollout_gbs // (dp_size * config.training.rollout_mbs)
@@ -211,6 +275,7 @@ def get_dataset_and_dataloader(
         batch_size=config.training.rollout_mbs,
         num_workers=config.data.dataloader_num_workers,
         drop_last=True,
+        multiprocessing_context=config.data.multiprocessing_method,
     )
 
     if config.training.eval_interval > 0:
@@ -230,6 +295,7 @@ def get_dataset_and_dataloader(
             batch_size=config.training.rollout_mbs,
             num_workers=config.data.dataloader_num_workers,
             drop_last=True,
+            multiprocessing_context=config.data.multiprocessing_method,
         )
     else:
         eval_dataset = None

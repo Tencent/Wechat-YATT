@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import inspect
 import os
 import random
@@ -6,7 +7,11 @@ import time
 import traceback
 from collections import defaultdict
 from datetime import datetime
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
+
+from gpatch_v4.compat import ensure_typing_self
+
+ensure_typing_self()
 
 import torch
 
@@ -24,6 +29,7 @@ from megatron.core import mpu
 from gpatch_v4.actor.mixin import (
     CheckpointConverterMixin,
     FlopsCounterMixin,
+    ProfileMixin,
     RetryActorMixin,
     TokenizerMixin,
     TrainingPltMixin,
@@ -35,13 +41,19 @@ from gpatch_v4.core.parallel_state import (
     is_last_rank,
     is_mp_and_cp_head,
     is_tp_and_cp_head,
+    preserve_rng_state,
 )
+from gpatch_v4.core.smart_pad_helper import DPBalanceHelper
 from gpatch_v4.orches.train_actor import BaseActor
 from gpatch_v4.rollout_generator import RolloutGeneratorFactory
 from gpatch_v4.training_backend import (
     BUILDIN_LOSS_FUNC,
     TrainingEngineFactory,
     register_custom_loss_fn,
+)
+from gpatch_v4.training_backend.loss import (
+    is_loss_registered,
+    register_custom_loss_fn as register_backend_custom_loss_fn,
 )
 from gpatch_v4.utils import (
     TimerSingleton,
@@ -58,19 +70,28 @@ from gpatch_v4.utils import (
 from gpatch_v4.utils.common_utils import compress_ppo_save_train_data
 from gpatch_v4.utils.resumable_distributed_sampler import ResumableDistributedSampler
 from gpatch_v4.utils.test_utils import save_data
-from gpatch_v4.utils.training_utils import get_dump_moe_metrics
+from gpatch_v4.utils.training_utils import (
+    align_sampler_num_samples,
+    get_dump_moe_metrics,
+)
 
 try:
-    from megatron.core.gcore_utils import clear_gathered_routing_info  # only branch wxdev support
+    from megatron.core.gcore_utils import (
+        clear_gathered_routing_info,  # only branch wxdev support
+    )
 except ImportError:
     clear_gathered_routing_info = None
 
 
 class FinetuneActor(
     BaseActor, TokenizerMixin, CheckpointConverterMixin, RetryActorMixin, TrainingPltMixin,
-    FlopsCounterMixin
+    FlopsCounterMixin, ProfileMixin
 ):
     """Ray actor for supervised fine-tuning (SFT)."""
+
+    # Log tag for train/eval prefixes; subclasses override to distinguish runs.
+    train_log_tag = "SFT"
+
     async def init(self, config):
         """Initialize the actor: parallel state, tokenizer, dataset, and model.
 
@@ -183,13 +204,49 @@ class FinetuneActor(
         if self.config.checkpoint.convert_mcore_to_hf_offline:
             self.config.checkpoint.no_load_optim = True
 
-        if self.config.training.loss_func not in BUILDIN_LOSS_FUNC:
-            assert self.config.training.loss_func == "custom", "Custom loss function must be provided"
+        # Keep custom-loss registration on the same table runtime resolves.
+        use_new_finetune_loss = (
+            self.config.training.training_backend == "fsdp2"
+            or not self.config.training.use_legacy_loss
+        )
+        if use_new_finetune_loss:
+            if not is_loss_registered(
+                self.config.training.training_backend, self.config.training.loss_func
+            ):
+                assert self.config.training.loss_func == "custom", (
+                    "Custom loss function must be provided"
+                )
+                for _backend in ("mcore", "fsdp2"):
+                    register_backend_custom_loss_fn(
+                        backend=_backend,
+                        loss_name=self.config.training.loss_func,
+                        py_path=self.config.training.loss_func_py_path,
+                        fn_name=self.config.training.loss_func_py_name,
+                    )
+        elif self.config.training.loss_func not in BUILDIN_LOSS_FUNC:
+            assert self.config.training.loss_func == "custom", (
+                "Custom loss function must be provided"
+            )
             register_custom_loss_fn(
                 self.config.training.loss_func,
                 self.config.training.loss_func_py_path,
                 self.config.training.loss_func_py_name,
             )
+
+    def _finetune_data_parallel_meta(self) -> Tuple[int, int]:
+        """Return (dp_rank, dp_size) used for SFT dataloader / GAS.
+
+        mlite dynamic CP uses logical DP=1 so every pool rank sees the same
+        global batch; the runtime plugin then schedules across DP×CP.
+        """
+        #TODO: 这里可能要抽成一个单一的函数，供其他地方调用
+        dist_config = self.config.policy.dist_config
+        if (
+            self.config.training.training_backend == "mlite" and
+            dist_config.dynamic_context_parallel
+        ):
+            return 0, 1
+        return mpu.get_data_parallel_rank(), mpu.get_data_parallel_world_size()
 
     async def setup_model_and_optimizer(self):
         """Build model, optimizer, and optionally rebuild dataloader for resume."""
@@ -197,9 +254,9 @@ class FinetuneActor(
         self.train_step = self.model_engine.setup_model_and_get_optimizer()
         logging_rank0(f"finished setup_model_and_optimizer at {self.train_step} ...")
         if self.train_step > 0:
-            # 如果是续训（train_step > 0），重建 dataloader 以跳过已训练的数据
-            self.build_dataset_and_dataloader(self.train_step)
-            logging_rank0(f"dataloader rebuilt form {self.train_step}.")
+            with preserve_rng_state():
+                self.build_dataset_and_dataloader(self.train_step)
+            logging_rank0(f"dataloader rebuilt from {self.train_step}.")
 
     def build_dataset_and_dataloader(self, resume_step=None):
         """Build training dataset and dataloader from a user-provided factory function.
@@ -225,11 +282,12 @@ class FinetuneActor(
             extra_args = {}
             if resume_step is not None and "meta_info" in fn_kwargs:
                 extra_args['meta_info'] = {'resume_step': resume_step}
+            dp_rank, dp_size = self._finetune_data_parallel_meta()
             fn_ret = fn(
                 config=self.config,
                 tokenizer=self.tokenizer,
-                dp_rank=mpu.get_data_parallel_rank(),
-                dp_size=mpu.get_data_parallel_world_size(),
+                dp_rank=dp_rank,
+                dp_size=dp_size,
                 **extra_args,
             )
 
@@ -244,14 +302,24 @@ class FinetuneActor(
 
         self.train_iter = None
         if resume_step is not None:
-            # 此时说明是第二次调用了，就不重复算了
+            self.align_and_resume_sampler(resume_step)
             return
         self.auto_calc_train_step()
 
+    def align_and_resume_sampler(self, resume_step):
+        if not isinstance(self.train_sampler, ResumableDistributedSampler):
+            return
+        _dp_rank, dp_size = self._finetune_data_parallel_meta()
+        mbs = self.config.training.train_mbs
+        gas = self.config.training.train_gbs // (dp_size * mbs)
+        step_per_epoch = self.train_sampler.num_samples // (gas * mbs)
+        assert self.config.training.train_step_per_epoch == step_per_epoch, f"train_step_per_epoch {self.config.training.train_step_per_epoch} != {step_per_epoch}"
+        align_sampler_num_samples(self.train_sampler, step_per_epoch, mbs, gas)
+        self.train_sampler.set_start_index(resume_step * gas, mbs)
+
     def auto_calc_train_step(self):
         training_config = self.config.training
-        dp_rank = mpu.get_data_parallel_rank()
-        dp_size = mpu.get_data_parallel_world_size()
+        dp_rank, dp_size = self._finetune_data_parallel_meta()
 
         gas = training_config.train_gbs // (dp_size * training_config.train_mbs)
         assert gas > 0, f"gradient_accumulation_steps must be positive, got {gas}"
@@ -265,7 +333,7 @@ class FinetuneActor(
         self.config.training.gradient_accumulation_steps = gas
         log(
             f"train_dataset length: {len(self.train_dataloader)=} {len(self.train_dataset)=} "
-            f"{dp_size=} {self.config.training.total_training_step=}"
+            f"{dp_rank=} {dp_size=} {self.config.training.total_training_step=}"
         )
 
         if self.config.training.eval_interval > 0:
@@ -294,7 +362,27 @@ class FinetuneActor(
         expanded_rbs = expand_rollout_batches(batched_data)
         return expanded_rbs
 
-    def _eval_loop(self, train_step):
+    def _setup_manual_gc(self) -> None:
+        if not self.config.training.manual_gc:
+            return
+        gc.disable()
+        gc.collect()
+
+    def _maybe_manual_gc(self, train_step: int) -> None:
+        training_config = self.config.training
+        if (
+            training_config.manual_gc and (train_step + 1) % training_config.manual_gc_interval == 0
+        ):
+            gc.collect()
+            empty_host = getattr(torch._C, "_host_emptyCache", None)
+            if empty_host is None:
+                return
+            try:
+                empty_host()
+            except Exception:
+                pass
+
+    def _eval_loop(self, train_step, commit=False):
         self._training_plt_report(TrainingPltMixin.TrainState.EVAL_START, {})
         timers = TimerSingleton.get_timer()
         timers("eval_loop", log_level=0).start(barrier=True)
@@ -323,12 +411,15 @@ class FinetuneActor(
         time_log_keys = ["eval_loop"]
         report_metric = record_time_to_metrics(timers, time_log_keys, report_metric, reset=True)
         if is_last_rank():
-            log_prefix = f"[SFT]eval "
-            TrainReporterSingleton.log_and_report(report_metric, train_step, log_prefix=log_prefix)
+            log_prefix = f"[{self.train_log_tag}]eval "
+            TrainReporterSingleton.log_and_report(
+                report_metric, train_step, log_prefix=log_prefix, commit=commit
+            )
         cpu_barrier()
         self._training_plt_report(TrainingPltMixin.TrainState.EVAL_END, {})
 
     async def _train_loop(self):
+        self.setup_profile()
         timers = TimerSingleton.get_timer()
         training_config = self.config.training
         num_microbatches = training_config.gradient_accumulation_steps
@@ -337,8 +428,10 @@ class FinetuneActor(
         init_epoch = init_step // training_config.train_step_per_epoch
         init_step = init_step % training_config.train_step_per_epoch
         eval_before_train_flag = self.config.training.eval_before_train
+        collected_metrics = []
 
         cpu_barrier()
+        self._setup_manual_gc()
         for epoch in range(init_epoch, training_config.num_train_epoches):
             if epoch == init_epoch and init_step > 0:
                 reset_start_index = False
@@ -355,6 +448,7 @@ class FinetuneActor(
                 start_steps_per_epoch, training_config.train_step_per_epoch
             ):
                 await asyncio.sleep(0.01)
+                timers("train_step_total", log_level=0).start(barrier=True)
                 self.last_progress_time = time.time()
 
                 if eval_before_train_flag and self.config.training.total_eval_step > 0:
@@ -364,16 +458,23 @@ class FinetuneActor(
                 timers("get_batched_data", log_level=0).start(barrier=True)
                 batched_data = []
                 for _ in range(num_microbatches):
-                    new_data = next(self.train_iter)
-                    batched_data.append(new_data)
+                    batched_data.append(next(self.train_iter))
                 expanded_rbs = self.process_batched_data(batched_data)
                 timers("get_batched_data").stop()
+
+                # ---- dp_balance for train: rebalance samples across DP ranks ----
+                if self.config.policy.balance_dp_seqlen:
+                    expanded_rbs = DPBalanceHelper.rebalance_row_batches_for_train(
+                        expanded_rbs,
+                        add_custom_keys=self.config.policy.dp_balance_extra_keys,
+                    )
+
                 if self.config.debug.save_every_rollout_data or (
                     self.config.debug.save_first_rollout_data and train_step == 0
                 ):
                     save_data(
                         expanded_rbs, "debug-tmp",
-                        f"sft_batches_{train_step}_{torch.distributed.get_rank()}.pt"
+                        f"{self.train_log_tag.lower()}_batches_{train_step}_{torch.distributed.get_rank()}.pt"
                     )
 
                 should_dump = training_config.ppo_dump_metrics_interval > 0 and (
@@ -382,10 +483,12 @@ class FinetuneActor(
                 self.model_engine.should_dump_metrics = should_dump
 
                 timers("train_step", log_level=0).start(barrier=True)
+                self.profile_start(train_step)
                 if not training_config.skip_train_step:
                     metric = self.model_engine.finetune_step(
                         expanded_rbs, num_microbatches, train_step
                     )
+                self.profile_end(train_step)
                 timers("train_step").stop()
                 self._training_plt_report(
                     TrainingPltMixin.TrainState.TRAIN_STEP, dict(step=train_step)
@@ -397,11 +500,16 @@ class FinetuneActor(
                 if clear_gathered_routing_info is not None:
                     clear_gathered_routing_info()
 
-                time_log_keys = ["get_batched_data", "train_step"]
+                del batched_data
+                self._maybe_manual_gc(train_step)
+                timers("train_step_total").stop()
+                time_log_keys = ["get_batched_data", "train_step", "train_step_total"]
                 metric = record_time_to_metrics(timers, time_log_keys, metric, reset=True)
 
                 mfu, avg_mfu = self.flops_counter_calc(
-                    train_step, expanded_rbs, metric['time_perf/train_step'],
+                    train_step,
+                    expanded_rbs,
+                    metric['time_perf/train_step'],
                     metric['finetune/seq_length'],
                     seqlen_sum=metric.get('finetune/dyn_cp_seqlen_sum'),
                     seqlen_sq_sum=metric.get('finetune/dyn_cp_seqlen_sq_sum'),
@@ -411,18 +519,23 @@ class FinetuneActor(
                     metric['finetune/avg_mfu'] = avg_mfu
 
                 if is_last_rank():
-                    log_prefix = f"[SFT] training train_step {train_step}/{training_config.total_training_step} epoch {epoch}"
+                    log_prefix = f"[{self.train_log_tag}] training train_step {train_step}/{training_config.total_training_step} epoch {epoch}"
                     TrainReporterSingleton.log_and_report(metric, train_step, log_prefix=log_prefix)
+                if self.config.debug.trainer_return_ppo_step_metrics:
+                    collected_metrics.append(metric)
                 cpu_barrier()
 
-                if self.config.training.total_eval_step is not None and self.config.training.total_eval_step > 0 and (
-                    train_step + 1
-                ) % training_config.eval_interval == 0:
+                train_step += 1
+
+                if (
+                    training_config.total_eval_step is not None
+                    and training_config.total_eval_step > 0
+                    and train_step % training_config.eval_interval == 0
+                ):
                     self._eval_loop(train_step)
 
-                train_step += 1
-                if train_step % training_config.save_interval == 0:
-                    self.model_engine.save_checkpoint(train_step)
+                if train_step % training_config.save_interval == 0 and not self.config.debug.disable_save_checkpoint:
+                    self.model_engine.save_checkpoint(train_step, dataloader=self.train_dataloader)
 
                 if train_step == training_config.exit_step:
                     break
@@ -436,18 +549,21 @@ class FinetuneActor(
         self.train_step_finished = True
 
         cpu_barrier()
-        # Only save final checkpoint if it wasn't already saved in the training loop
-        if train_step % training_config.save_interval != 0:
-            self.model_engine.save_checkpoint(train_step)
+        if not self.config.debug.disable_save_checkpoint:
+            if train_step % training_config.save_interval != 0:
+                self.model_engine.save_checkpoint(train_step, dataloader=self.train_dataloader)
 
         if is_last_rank():
             TrainReporterSingleton.finish()
 
+        return collected_metrics
+
     async def train_loop(self):
         try:
             self._training_plt_report(TrainingPltMixin.TrainState.TRAIN_START, {})
-            await self._train_loop()
+            ret = await self._train_loop()
             self._training_plt_report(TrainingPltMixin.TrainState.TRAIN_END, {})
+            return ret
         except Exception as e:
             log(f"train_loop error: {e}")
             traceback.print_exc()

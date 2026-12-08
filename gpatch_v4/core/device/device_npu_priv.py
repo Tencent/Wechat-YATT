@@ -29,12 +29,23 @@ class NpuDeviceBackend(DeviceProtocol):
         return "npu"
 
     @property
+    def kernel_device_name(self) -> str:
+        return "npu_priv"
+
+    @property
     def dist_backend(self) -> str:
         return "hccl"
 
     @property
     def visible_devices_env_var(self) -> str:
         return "ASCEND_RT_VISIBLE_DEVICES"
+
+    @property
+    def sync_param_offload(self) -> bool:
+        return False
+
+    def preprocess_before_build_sgl_engine(self) -> None:
+        return
 
     def get_flash_attn_varlen_func(self, max_segment_len=4096, **kwargs):
         import torch_npu

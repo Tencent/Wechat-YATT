@@ -9,23 +9,24 @@ training:
   rollout_mbs: 1
   sampling_repeat_n: 8
   sampling_keep_n: 8
-  train_gbs: 2048
+  train_gbs: 256
   train_mbs: 1
   data_parallel_random_init: False
   save_interval: 100
   eval_interval: 0
   eval_before_train: False
   build_from_mbridge: True
-  num_train_epoches: 2
+  num_train_epoches: 1
   ppo_max_epochs_2: 1
-  seq_length: 4096
+  seq_length: 16384
+  attention_backend: flash
   metrics_report:
     - "acc_reward"
     - "fmt_reward"
 
 checkpoint:
-  load_ckpt_path: save_qwen_2_5_1_5b_grpo_dapo17k
-  save_ckpt_path: save_qwen_2_5_1_5b_grpo_dapo17k
+  load_ckpt_path: qwen3_4b_dapo17k
+  save_ckpt_path: qwen3_4b_dapo17k
   convert_mcore_to_hf_online: True
   mbridge_distributed_filesystem: True
 
@@ -33,7 +34,7 @@ optimizer:
   lr: 1.0e-6
   lr_warmup_steps: 2
   lr_decay_style: "cosine"
-  weight_decay: 0.0
+  weight_decay: 0.01
   adam_beta1: 0.9
   adam_beta2: 0.999
   adam_epsilon: 1.0e-8
@@ -44,29 +45,35 @@ data:
 
   py_path: "tasks/math_rl_v4/dapo_dataset.py"
   fn_name: "get_dataset_and_dataloader"
+  system_prompt: "Please reason step by step, keep your reasoning as short as possible, overlong response will be penalized, and put your final answer within \\boxed{}."
   dataloader_num_workers: 1
   dataloader_pin_memory: True
 
 policy:
   dist_config:
     tensor_model_parallel_size: 2
-    pipeline_model_parallel_size: 2
-  model_arch: qwen2
-  hf_model_path: "sft_convert/hf/3357/"
-  hf_tokenizer_path: "sft_convert/hf/3357/"
-  ref_hf_model_path: "sft_convert/hf/3357/"
+    pipeline_model_parallel_size: 1
+    context_parallel_size: 2
+  model_arch: qwen3
+  hf_model_path: "hf-hub/Qwen/Qwen3-4B"
+  hf_tokenizer_path: "hf-hub/Qwen/Qwen3-4B"
+  ref_hf_model_path: "hf-hub/Qwen/Qwen3-4B"
   sampler_client:
     rpc_type: ray
   gen_rm_client:
     rpc_type: ray
   bt_rm_client:
     rpc_type: ray
+  smart_pad_infer: True
+  smart_pad_train: True
+  override_transformer_config:
+    calculate_per_token_loss: true
 
 sampler:
   backend: sglang
   model_info:
-    - model_arch: qwen2
-      hf_model_path: "sft_convert/hf/3357/"
+    - model_arch: qwen3
+      hf_model_path: "hf-hub/Qwen/Qwen3-4B"
 
   infer_engine_configs:
     - dist_config:
@@ -76,13 +83,13 @@ sampler:
       max_running_requests: 128
       temperature: 1.0
       top_p: 1.0
-      generate_max_tokens: 2048
+      generate_max_tokens: 8192
 
 bt_rm:
   reward_type: "rule_only"
   reward_model_info:
-    - model_arch: "qwen2.5-math-rm-72b"
-      hf_model_path: "hf-hub/Qwen/Qwen2.5-Math-RM-72B/"
+    - model_arch: "qwen3"
+      hf_model_path: "hf-hub/Qwen/Qwen3-4B"
       reward_py_path: tasks/math_rl_v4/bt_reward_dapo.py
       parse_reward_fn_name: dapo_math_rule_reward
       reward_weight: 1.0
@@ -91,8 +98,22 @@ bt_rm:
         nnodes: -1
 
 ppo:
+  advantage_type: "grpo"
+  loss_func: "grpo"
+  use_legacy_loss: False
   grpo_advantage_epsilon: 1.0e-4
-  ppo_ratio_eps: 0.2
+  grpo_kl_loss_beta: 0.0
+  ppo_ratio_eps: 0.0
+  ppo_clip_ratio_low: 0.2
+  ppo_clip_ratio_high: 0.28
+  ppo_dual_clip_ratio_c: 10.0
+  ppo_entropy_bonus: 0.0
+  ppo_logps_ratio_clamp: 20.0
+  # Exercise response-padded path: TIS sequence uses masked_sum_expand, not THD.
+  enable_off_policy_correction: True
+  off_policy_correction_level: "sequence"
+  off_policy_correction_mode: "truncate"
+  off_policy_correction_upper_bound: 2.0
 
 debug:
   save_first_rollout_data: True

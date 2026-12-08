@@ -59,6 +59,10 @@ class ApplySamplingRolloutAttrMultiModal(ApplySamplingRolloutAttrBase):
         return rollout_batch
 
     @override
+    def cached_rollout_attrs(self) -> Dict[str, Dict[str, Any]]:
+        return self.mm_data_cache
+
+    @override
     def remove_rollout_attr(self, rollout_batch: Dict[str, Any]) -> Dict[str, Any]:
         """Second pass: strip cached fields again before next send (avoid OOM).
 
@@ -105,10 +109,16 @@ class ApplySamplingRolloutAttrMultiModal(ApplySamplingRolloutAttrBase):
         for rollout_batch in rollout_batches:
             assert "unique_id" in rollout_batch
             uniq_ids = rollout_batch.pop("unique_id")
-            for unique_id in uniq_ids:
-                assert unique_id in self.mm_data_cache, f"error: {unique_id=} {self.mm_data_cache.keys()=}"
-                self.mm_data_used.add(unique_id)
-                for k, v in self.mm_data_cache[unique_id].items():
+            parent_uid_list = rollout_batch.pop("parent_unique_id", None)
+            for idx, unique_id in enumerate(uniq_ids):
+                lookup_id = unique_id
+                if lookup_id not in self.mm_data_cache and parent_uid_list is not None:
+                    lookup_id = parent_uid_list[idx]
+                assert lookup_id in self.mm_data_cache, (
+                    f"error: {unique_id=} {lookup_id=} {self.mm_data_cache.keys()=}"
+                )
+                self.mm_data_used.add(lookup_id)
+                for k, v in self.mm_data_cache[lookup_id].items():
                     if k not in rollout_batch:
                         rollout_batch[k] = []
                     rollout_batch[k].append(v)
@@ -135,9 +145,15 @@ class ApplySamplingRolloutAttrMultiModal(ApplySamplingRolloutAttrBase):
         for rollout_batch in rollout_batches:
             assert "unique_id" in rollout_batch
             uniq_ids = rollout_batch["unique_id"]
-            for unique_id in uniq_ids:
-                assert unique_id in self.mm_data_cache, f"error: {unique_id=} {self.mm_data_cache.keys()=}"
-                for k, v in self.mm_data_cache[unique_id].items():
+            parent_uid_list = rollout_batch.get("parent_unique_id")
+            for idx, unique_id in enumerate(uniq_ids):
+                lookup_id = unique_id
+                if lookup_id not in self.mm_data_cache and parent_uid_list is not None:
+                    lookup_id = parent_uid_list[idx]
+                assert lookup_id in self.mm_data_cache, (
+                    f"error: {unique_id=} {lookup_id=} {self.mm_data_cache.keys()=}"
+                )
+                for k, v in self.mm_data_cache[lookup_id].items():
                     if k not in rollout_batch:
                         rollout_batch[k] = []
                     rollout_batch[k].append(v)
@@ -250,12 +266,14 @@ class SamplerGenerateFuncMultiModal(SamplerGenerateFunc):
 
             assert conversations[-1]['role'] != "assistant"
             add_generation_prompt = True
+            # Align with verl: when ignore_thinking_flag, omit enable_thinking
+            # entirely (Qwen3 False injects empty <think></think>).
             all_text = self.processor.apply_chat_template(
                 conversations,
                 tools=json_data.get("tools", None),
                 tokenize=False,
                 add_generation_prompt=add_generation_prompt,
-                enable_thinking=config.training.enable_thinking,
+                **config.training.chat_template_thinking_kwargs(),
             )
 
             prompt_texts_or_id = self.processor.tokenizer([all_text])["input_ids"][0]
@@ -266,8 +284,16 @@ class SamplerGenerateFuncMultiModal(SamplerGenerateFunc):
         return prompt_texts_or_ids, raw_images, raw_audios, labels, batch
 
     @override
-    async def __call__(self, config, infer_engine, idx, tokenizer, batched_data,
-                       sampling_repeat_n) -> Dict[str, List[Any]]:
+    async def __call__(
+        self,
+        config,
+        infer_engine,
+        idx,
+        tokenizer,
+        batched_data,
+        sampling_repeat_n,
+        is_eval: bool = False
+    ) -> Dict[str, List[Any]]:
         if self.processor is None:
             model_info = config.sampler.model_info[idx]
             self.processor = AutoProcessor.from_pretrained(model_info.hf_model_path)
@@ -275,6 +301,7 @@ class SamplerGenerateFuncMultiModal(SamplerGenerateFunc):
         sampling_params = infer_engine.get_sampling_params_from_config(
             config.sampler.infer_engine_configs[idx],
             tokenizer.eos_token_id,
+            is_eval=is_eval,
         )
 
         prompt_texts_or_ids, raw_images, raw_audios, labels, prompt_data = self.get_batch(
@@ -284,6 +311,8 @@ class SamplerGenerateFuncMultiModal(SamplerGenerateFunc):
         tokens_from_dataset = prompt_data["tokens"]
         prompt_len_from_dataset = prompt_data["prompt_len"]
         json_data_list = batched_data["json_data_list"]
+        teacher_tokens_from_dataset = prompt_data.get("teacher_tokens", None)
+        teacher_prompt_len_from_dataset = prompt_data.get("teacher_prompt_len", None)
 
         # Audio sample rate must match what the training-side feature extractor uses;
         # this is fixed to 16kHz for Qwen3-Omni (Whisper extractor).
@@ -327,6 +356,9 @@ class SamplerGenerateFuncMultiModal(SamplerGenerateFunc):
         rollout_log_probs = []
         routed_experts_list = []
         pad_token_id = tokenizer.pad_token_id
+        teacher_tokens = []
+        teacher_squence_lengths = []
+        teacher_prompt_lengths = []
 
         hf_cfg = config.policy.hf_config
         # for qwen3-omni
@@ -384,6 +416,19 @@ class SamplerGenerateFuncMultiModal(SamplerGenerateFunc):
             routed_experts = process_routed_experts(one_output, num_layers, moe_router_topk)
             routed_experts_list.append(routed_experts)
 
+            # 组装 teacher tokens
+            if teacher_tokens_from_dataset is not None:
+                i = gi // sampling_repeat_n
+                teacher_prompt_len = teacher_prompt_len_from_dataset[i]
+                one_teacher_token_ids = teacher_tokens_from_dataset[i][:teacher_prompt_len].tolist()
+                token_ids = one_teacher_token_ids + output_token_ids
+                assert len(token_ids) <= config.training.seq_length
+                teacher_tokens.append(torch.tensor(token_ids, dtype=torch.long))
+                teacher_squence_lengths.append(torch.tensor(len(token_ids), dtype=torch.long))
+                teacher_prompt_lengths.append(
+                    torch.tensor(len(one_teacher_token_ids), dtype=torch.long)
+                )
+
         labels = [label for label in labels for _ in range(sampling_repeat_n)]
         rank_unique_ids = [
             unique_id for unique_id in rank_unique_ids for _ in range(sampling_repeat_n)
@@ -401,6 +446,14 @@ class SamplerGenerateFuncMultiModal(SamplerGenerateFunc):
             rollout_log_probs=rollout_log_probs,
             unique_id=rank_unique_ids,
         )
+
+        if teacher_tokens_from_dataset is not None:
+            assert len(labels) == len(teacher_tokens)
+            assert len(labels) == len(teacher_squence_lengths)
+            assert len(labels) == len(teacher_prompt_lengths)
+            rollout_batch["teacher_tokens"] = teacher_tokens
+            rollout_batch["teacher_sequence_lengths"] = teacher_squence_lengths
+            rollout_batch["teacher_prompt_lengths"] = teacher_prompt_lengths
 
         if config.training.moe_router_replay:
             rollout_batch["routed_experts"] = routed_experts_list

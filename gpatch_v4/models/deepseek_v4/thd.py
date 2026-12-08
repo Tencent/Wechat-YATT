@@ -40,6 +40,7 @@ __all__ = [
     "make_packed_seq_layout",
     "pack_sequences",
     "cp_slice_layout",
+    "count_cross_cp_segments",
 ]
 
 # ---------------------------------------------------------------------------
@@ -114,6 +115,17 @@ class PackedSeqParams:
 
     qkv_format : str
         Always ``"thd"``.
+    cp_partition_mode : str
+        Always ``"contiguous"``.
+    split_sizes_cont_to_zz : list of int, optional
+        Per-destination token counts for contiguous-to-zigzag all-to-all.
+        Populated by ``cp_chunk_data`` on the rank-local copy.
+    split_sizes_zz_to_cont : list of int, optional
+        Per-source token counts received by the rank's zigzag partition.
+        Populated together with ``split_sizes_cont_to_zz``.
+    order_cont_to_zz : Tensor, optional
+        Rank-local permutation that groups contiguous tokens by zigzag
+        destination rank.
     """
 
     cu_seqlens_q: torch.Tensor  # TODO unused: 仅 __post_init__/validate 自查 + make_packed_seq_layout 内部建 seg_id；外部未读
@@ -121,6 +133,7 @@ class PackedSeqParams:
     max_seqlen_q: int  # TODO unused: 外部未读
     total_seqlen: int  # used: cp.py:cp_chunk_data
     qkv_format: str = "thd"  # TODO unused: 仅 __post_init__ assert，没人读字段值
+    cp_partition_mode: str = "contiguous"
     # Derived layout, computed by :func:`pack_sequences` (or
     # :func:`make_packed_seq_layout`) at construction. Default ``None``
     # exists only so test fixtures can build a bare PSP without the layout
@@ -128,6 +141,9 @@ class PackedSeqParams:
     # ``cp_chunk_data`` returns a new PSP with a CP-rank-sliced layout
     # (see :func:`cp_slice_layout`).
     layout: "_PackedSeqLayout | None" = None
+    split_sizes_cont_to_zz: list[int] | None = None
+    split_sizes_zz_to_cont: list[int] | None = None
+    order_cont_to_zz: torch.Tensor | None = None
 
     def __post_init__(self) -> None:
         assert self.cu_seqlens_q.shape == self.cu_seqlens_q_padded.shape
@@ -135,8 +151,26 @@ class PackedSeqParams:
         assert self.cu_seqlens_q_padded.dtype == torch.int64
         assert self.cu_seqlens_q.device == self.cu_seqlens_q_padded.device
         assert self.qkv_format == "thd"
+        assert self.cp_partition_mode == "contiguous"
         assert isinstance(self.max_seqlen_q, int) and self.max_seqlen_q > 0
         assert isinstance(self.total_seqlen, int) and self.total_seqlen > 0
+        assert (self.split_sizes_cont_to_zz is None) == (self.split_sizes_zz_to_cont is None)
+        assert (self.split_sizes_cont_to_zz is None) == (self.order_cont_to_zz is None)
+        if self.split_sizes_cont_to_zz is not None:
+            assert self.split_sizes_zz_to_cont is not None
+            assert self.order_cont_to_zz is not None
+            cp_size = len(self.split_sizes_cont_to_zz)
+            assert cp_size > 0
+            assert len(self.split_sizes_zz_to_cont) == cp_size
+            assert self.total_seqlen % (2 * cp_size) == 0
+            assert all(n >= 0 for n in self.split_sizes_cont_to_zz)
+            assert all(n >= 0 for n in self.split_sizes_zz_to_cont)
+            s_local = self.total_seqlen // cp_size
+            assert sum(self.split_sizes_cont_to_zz) == s_local
+            assert sum(self.split_sizes_zz_to_cont) == s_local
+            assert self.order_cont_to_zz.shape == (s_local, )
+            assert self.order_cont_to_zz.dtype == torch.int64
+            assert self.order_cont_to_zz.device == self.cu_seqlens_q_padded.device
 
     def validate(self) -> None:
         """Value/monotonicity/consistency checks; triggers GPU→CPU sync.
@@ -149,7 +183,9 @@ class PackedSeqParams:
         assert (self.cu_seqlens_q[1:] >= self.cu_seqlens_q[:-1]).all().item()
         assert (self.cu_seqlens_q_padded[1:] >= self.cu_seqlens_q_padded[:-1]).all().item()
         assert (self.cu_seqlens_q <= self.cu_seqlens_q_padded).all().item()
-        assert int((self.cu_seqlens_q_padded[1:] - self.cu_seqlens_q_padded[:-1]).max()) == self.max_seqlen_q
+        assert int(
+            (self.cu_seqlens_q_padded[1:] - self.cu_seqlens_q_padded[:-1]).max()
+        ) == self.max_seqlen_q
         assert int(self.cu_seqlens_q_padded[-1]) == self.total_seqlen
 
 
@@ -218,14 +254,21 @@ class _PerMLayout:
         non-leading seg in the "with CP all2all prefix" view. Used by CSA /
         Indexer to zero-kv / ``-inf``-gate the Ca half of seg-boundary
         windows.
+
+    causal_threshold_per_token_zz : Tensor, optional
+        Shape ``[s_local]`` long. Same values as
+        ``causal_threshold_per_token`` but gathered into zigzag receive
+        order for this CP rank. Populated by ``cp_chunk_data`` only;
+        ``None`` on the global layout from :func:`pack_sequences`.
     """
 
-    causal_threshold_per_token: torch.Tensor            # used: HCA / Indexer future-causal gate
-    seg_id_per_wnd: torch.Tensor                        # used: HCA/Indexer cross_seg_mask + Indexer top-k seg-membership check
-    wnd_pos_ids: torch.Tensor                           # used: HCA compressor RoPE positions (no CP prefix)
-    wnd_pos_ids_with_prefix: torch.Tensor               # used: CSA/Indexer compressor RoPE positions (with CP prefix)
-    pad_token_mask_with_prefix: torch.Tensor            # used: CSA/Indexer pad-token gate -inf
+    causal_threshold_per_token: torch.Tensor  # used: HCA / Indexer future-causal gate
+    seg_id_per_wnd: torch.Tensor  # used: HCA/Indexer cross_seg_mask + Indexer top-k seg-membership check
+    wnd_pos_ids: torch.Tensor  # used: HCA compressor RoPE positions (no CP prefix)
+    wnd_pos_ids_with_prefix: torch.Tensor  # used: CSA/Indexer compressor RoPE positions (with CP prefix)
+    pad_token_mask_with_prefix: torch.Tensor  # used: CSA/Indexer pad-token gate -inf
     first_of_seg_window_mask_with_prefix: torch.Tensor  # used: CSA/Indexer first-of-seg Ca slot zero+gate
+    causal_threshold_per_token_zz: torch.Tensor | None = None  # used: Indexer fused zigzag mask/topk
 
 
 @dataclass(frozen=True)
@@ -247,10 +290,20 @@ class _PackedSeqLayout:
     seg_id_per_token_full : Tensor
         Shape ``[T]`` long, **always global** (``cp_slice_layout`` does
         NOT slice this field). Same content as ``seg_id_per_token``
-        before CP slicing; kept as a separate field so attention's CP
-        path can take a per-rank slice with arbitrary ``swa_prefix_len``
-        (which depends on the layer's ``sliding_window``, not on ``m``,
-        and isn't known until layer-time).
+        before CP slicing. Prefer :attr:`seg_id_per_token_with_prefix`
+        for SWA kv-side cross-seg gate when the layout was CP-sliced with
+        ``sliding_window``.
+
+    seg_id_per_token_with_prefix : Tensor
+        Shape ``[T]`` long (global); after :func:`cp_slice_layout` shape
+        ``[s_local + l_swa_prefix]`` where ``l_swa_prefix = 0`` on rank
+        0 and ``sliding_window - 1`` on rank > 0. Seg id per token in
+        the SWA kv buffer view (``swa_ring_kv`` prefix + local kv).
+
+        Example (W=4, cp_size=2, s_local=4, rank=1)::
+
+            seg_id_per_token_with_prefix = seg_id_full[0:7]
+            # kv buffer slots [0..6] = prefix [0..2] ++ local [3..6]
 
     pad_token_mask : Tensor
         Shape ``[T]`` bool. ``True`` at pad slots, ``False`` at effective
@@ -263,16 +316,35 @@ class _PackedSeqLayout:
             pad_token_mask = [F]*10 + [T]*6 + [F]*20 + [T]*4
             #                └seg 0─┘└pad─┘ └─seg 1──┘└pad┘
 
+    pad_token_mask_full : Tensor
+        Shape ``[T]`` bool, always global after :func:`cp_slice_layout`.
+        DSpark uses it with global anchor coordinates while the backbone uses
+        the rank-local :attr:`pad_token_mask`.
+
     per_m : dict[int, _PerMLayout]
         One bundle per ``m`` in ``sorted(set(config.compress_rates.values()))``;
         see :class:`_PerMLayout`. Default V4 ``compress_rates = {4, 128}``
         ⇒ keys ``{4, 128}``.
+
+    sliding_window : int
+        From ``config.sliding_window``; used by :func:`cp_slice_layout` for
+        ``seg_id_per_token_with_prefix`` SW prefix length.
+
+    seg_id_per_token_zz : Tensor, optional
+        Shape ``[s_local]`` long. Same values as ``seg_id_per_token_full``
+        but gathered into zigzag receive order for this CP rank.
+        Populated by ``cp_chunk_data`` only; ``None`` on the global layout
+        from :func:`pack_sequences`.
     """
 
-    seg_id_per_token: torch.Tensor       # used: modeling cross_seg_mask（HCA / Indexer 各 1 处）
-    seg_id_per_token_full: torch.Tensor  # used: attention CP path cross-seg gate；cp_slice_layout 不切（保持全局 [T]），attention 按 swa_prefix_len 自切
-    pad_token_mask: torch.Tensor         # used: _per_m_layout 内部作 pad_token_mask_with_prefix 来源
+    seg_id_per_token: torch.Tensor  # used: modeling cross_seg_mask（HCA / Indexer 各 1 处）
+    seg_id_per_token_full: torch.Tensor  # used: build_cp_causal_mask 等仍读全局 [T] 的路径
+    seg_id_per_token_with_prefix: torch.Tensor  # used: fused SWA kv-side cross-seg gate
+    pad_token_mask: torch.Tensor  # used: _per_m_layout 内部作 pad_token_mask_with_prefix 来源
+    pad_token_mask_full: torch.Tensor  # used: DSpark global anchor context pad gate
     per_m: dict[int, _PerMLayout]
+    sliding_window: int
+    seg_id_per_token_zz: torch.Tensor | None = None  # used: Indexer fused zigzag mask/topk
 
 
 # Public alias for cross-module type hints; the underscore prefix is kept on
@@ -339,7 +411,9 @@ def _per_m_layout(
     for i in range(n_segs):
         seg_start = cu_seqlens_q_padded[i]
         seg_end = cu_seqlens_q_padded[i + 1]
-        pos_ids[seg_start:seg_end] = torch.arange(seg_end - seg_start, dtype=torch.long, device=device)
+        pos_ids[seg_start:seg_end] = torch.arange(
+            seg_end - seg_start, dtype=torch.long, device=device
+        )
     wnd_pos_ids = pos_ids[::m]
     wnd_pos_ids_with_prefix = pos_ids[::m]
 
@@ -366,8 +440,7 @@ def make_packed_seq_layout(
         ``max_seqlen_q`` / ``total_seqlen``.
 
     config : DeepseekV4Config
-        Used only to read ``compress_rates`` (a ``dict[str, int]``) for the
-        per-``m`` bundle keys.
+        Used to read ``compress_rates`` and ``sliding_window``.
 
     Returns
     -------
@@ -404,9 +477,46 @@ def make_packed_seq_layout(
     return _PackedSeqLayout(
         seg_id_per_token=seg_id_per_token,
         seg_id_per_token_full=seg_id_per_token,
+        seg_id_per_token_with_prefix=seg_id_per_token,
         pad_token_mask=pad_token_mask,
+        pad_token_mask_full=pad_token_mask,
         per_m=per_m,
+        sliding_window=config.sliding_window,
     )
+
+
+def count_cross_cp_segments(cu_seqlens_padded: torch.Tensor, cp_size: int) -> int:
+    """Count packed segments whose padded span covers more than one CP chunk.
+
+    A segment ``[s, e)`` crosses CP if ``s // s_local != (e - 1) // s_local``.
+    Segments that end exactly on a CP cut do not count.
+
+    Parameters
+    ----------
+    cu_seqlens_padded : Tensor
+        Shape ``[N+1]``; ``cu[-1]`` MUST be divisible by ``cp_size``.
+    cp_size : int
+
+    Returns
+    -------
+    int
+        0 when ``cp_size == 1`` or every segment lies inside one chunk.
+    """
+    assert cp_size >= 1, f"cp_size must be >= 1, got {cp_size}"
+    if cp_size == 1:
+        return 0
+    total = int(cu_seqlens_padded[-1].item())
+    assert total % cp_size == 0, (
+        f"cu_seqlens_padded[-1] ({total}) must be divisible by cp_size ({cp_size})"
+    )
+    s_local = total // cp_size
+    start = cu_seqlens_padded[:-1]
+    end = cu_seqlens_padded[1:]
+    # 防止空段，物理占位长度为0。当前代码基本不会出现了。之前已经处理过了
+    valid = end > start
+    owner_start = torch.div(start, s_local, rounding_mode="floor")
+    owner_end = torch.div(end - 1, s_local, rounding_mode="floor")
+    return int(((owner_start != owner_end) & valid).sum().item())
 
 
 def cp_slice_layout(
@@ -437,7 +547,12 @@ def cp_slice_layout(
         ├───────────────────────────────────────────────┼──────────────────────┼─────────────────────────────┤
         │ seg_id_per_token_full                         │ ❌ stay global       │ [T]                         │
         ├───────────────────────────────────────────────┼──────────────────────┼─────────────────────────────┤
+        │ seg_id_per_token_with_prefix                  │ ✅ slice with SW     │ [s_local + l_swa_prefix]    │
+        │                                               │    prefix            │                             │
+        ├───────────────────────────────────────────────┼──────────────────────┼─────────────────────────────┤
         │ pad_token_mask                                │ ✅ slice             │ [s_local]                   │
+        ├───────────────────────────────────────────────┼──────────────────────┼─────────────────────────────┤
+        │ pad_token_mask_full                           │ ❌ stay global       │ [T]                         │
         ├───────────────────────────────────────────────┼──────────────────────┼─────────────────────────────┤
         │ per_m.causal_threshold_per_token              │ ✅ slice             │ [s_local]                   │
         ├───────────────────────────────────────────────┼──────────────────────┼─────────────────────────────┤
@@ -450,6 +565,10 @@ def cp_slice_layout(
         │ per_m.first_of_seg_window_mask_with_prefix    │ ✅ slice with prefix │ [(s_local + l_prefix) // m] │
         ├───────────────────────────────────────────────┼──────────────────────┼─────────────────────────────┤
         │ per_m.seg_id_per_wnd                          │ ❌ stay global       │ [T // m]                    │
+        ├───────────────────────────────────────────────┼──────────────────────┼─────────────────────────────┤
+        │ seg_id_per_token_zz                           │ ✅ zigzag gather     │ [s_local]                   │
+        ├───────────────────────────────────────────────┼──────────────────────┼─────────────────────────────┤
+        │ per_m.causal_threshold_per_token_zz           │ ✅ zigzag gather     │ [s_local]                   │
         └───────────────────────────────────────────────┴──────────────────────┴─────────────────────────────┘
 
     q-axis fields are sliced to ``s_local`` so consumers index with the
@@ -458,6 +577,13 @@ def cp_slice_layout(
     stage-2, and per-query causality references that global axis. The
     ``with_prefix`` per-token positional fields carry the m-token CP
     all2all prefix that :func:`compressor_cp_ring` prepends on rank > 0.
+
+    ``*_zz`` fields are also rank-local ``[s_local]``, but ordered in
+    zigzag receive order (not contiguous ``sl``). They are filled by
+    :func:`gpatch_v4.models.deepseek_v4.cp.cp_chunk_data` after this
+    slice — gathering from the global vectors with the same token index
+    map that ``indexer_zigzag_all_to_all(..., cont_to_zz=True)`` would
+    produce.
 
     Parameters
     ----------
@@ -483,6 +609,9 @@ def cp_slice_layout(
     s_local = total_seqlen // cp_size
     start = cp_rank * s_local
     sl = slice(start, start + s_local)
+    sliding_window = layout.sliding_window
+    l_swa_prefix = 0 if cp_rank == 0 else sliding_window - 1
+    sl_swa_with_prefix = slice(start - l_swa_prefix, start + s_local)
 
     new_per_m: dict[int, _PerMLayout] = {}
     for m, per_m in layout.per_m.items():
@@ -500,21 +629,22 @@ def cp_slice_layout(
         new_per_m[m] = dataclasses.replace(
             per_m,
             causal_threshold_per_token=per_m.causal_threshold_per_token[sl],
-            wnd_pos_ids=per_m.wnd_pos_ids[sl_wnd],                                        # HCA RoPE
-            wnd_pos_ids_with_prefix=per_m.wnd_pos_ids_with_prefix[sl_wnd_with_prefix],    # CSA/Indexer RoPE
+            wnd_pos_ids=per_m.wnd_pos_ids[sl_wnd],  # HCA RoPE
+            wnd_pos_ids_with_prefix=per_m.
+            wnd_pos_ids_with_prefix[sl_wnd_with_prefix],  # CSA/Indexer RoPE
             pad_token_mask_with_prefix=per_m.pad_token_mask_with_prefix[sl_with_prefix],
-            first_of_seg_window_mask_with_prefix=per_m.first_of_seg_window_mask_with_prefix[sl_wnd_with_prefix],
+            first_of_seg_window_mask_with_prefix=per_m.
+            first_of_seg_window_mask_with_prefix[sl_wnd_with_prefix],
         )
 
     return _PackedSeqLayout(
-        # Per-token q-side fields: slice to s_local (no prefix).
         seg_id_per_token=layout.seg_id_per_token[sl],
-        # ``seg_id_per_token_full`` stays global so attention's CP path
-        # can take a per-rank slice with arbitrary ``swa_prefix_len``
-        # (depends on the layer's sliding_window, not on m).
         seg_id_per_token_full=layout.seg_id_per_token_full,
+        seg_id_per_token_with_prefix=layout.seg_id_per_token_with_prefix[sl_swa_with_prefix],
         pad_token_mask=layout.pad_token_mask[sl],
+        pad_token_mask_full=layout.pad_token_mask_full,
         per_m=new_per_m,
+        sliding_window=layout.sliding_window,
     )
 
 
@@ -529,6 +659,7 @@ def pack_sequences(
     *,
     config: "DeepseekV4Config",
     pad_to_multiple_of: int,
+    cp_size: int = 1,
     pad_token_id: int = 0,
     label_ignore_index: int = -100,
     device: torch.device | None = None,
@@ -537,12 +668,8 @@ def pack_sequences(
 
     Each segment of length ``s_i`` is right-padded with ``pad_token_id`` to
     the next multiple of ``pad_to_multiple_of`` (call it ``s_i_padded``).
-    Position ids are seg-local (each segment counts from 0, including the
-    pad tail) and returned **alongside** :class:`PackedSeqParams` rather
-    than inside it, so the caller can cp-slice / device-move them without
-    rebuilding the layout fields. Labels (when provided) get
-    ``label_ignore_index`` at the last effective position of every segment
-    and at every pad position.
+    When ``cp_size > 1``, the last segment is further padded so that
+    ``T_TOTAL`` is a multiple of ``cp_size * pad_to_multiple_of``.
 
     Parameters
     ----------
@@ -553,19 +680,15 @@ def pack_sequences(
         must match the corresponding ``input_ids[i]``.
     config : DeepseekV4Config
         Used to build the per-``m`` layout (read ``compress_rates``).
-        Carrying the layout inside :class:`PackedSeqParams` lets
-        ``cp_chunk_data`` slice both data and layout in one place.
     pad_to_multiple_of : int
         Each segment's padded length is the smallest multiple of this
-        value that's ``>= s_i``. Caller passes ``max(config.compress_rates.values())``
-        (V4-Flash default = 128).
+        value that's ``>= s_i``.
+    cp_size : int
+        Context-parallelism world size. ``T_TOTAL`` is guaranteed to be
+        a multiple of ``cp_size * pad_to_multiple_of``.
     pad_token_id : int
-        Token id used for pad slots in ``input_ids_packed``. Default 0.
     label_ignore_index : int
-        Value used to mask segment-final tokens and pad tokens in
-        ``labels_packed``. Default -100.
     device : torch.device | None
-        Output device; defaults to ``input_ids[0].device``.
 
     Returns
     -------
@@ -576,8 +699,6 @@ def pack_sequences(
     labels_packed : Tensor | None
         Shape ``[1, T]`` long, or ``None`` if ``labels`` is ``None``.
     psp : PackedSeqParams
-        Holds ``cu_seqlens_q`` / ``cu_seqlens_q_padded`` / ``max_seqlen_q`` /
-        ``total_seqlen``.
     """
     if len(input_ids) == 0:
         raise ValueError("input_ids must be a non-empty list")
@@ -588,6 +709,8 @@ def pack_sequences(
 
     if device is None:
         device = input_ids[0].device
+
+    total_align = cp_size * pad_to_multiple_of
 
     seqlens: list[int] = []
     padded_seqlens: list[int] = []
@@ -613,6 +736,11 @@ def pack_sequences(
         s_padded = ((s + pad_to_multiple_of - 1) // pad_to_multiple_of) * pad_to_multiple_of
         seqlens.append(s)
         padded_seqlens.append(s_padded)
+
+    T = sum(padded_seqlens)
+    if T % total_align != 0:
+        extra = total_align - (T % total_align)
+        padded_seqlens[-1] += extra
 
     T = sum(padded_seqlens)
     n_segs = len(seqlens)
@@ -647,7 +775,6 @@ def pack_sequences(
             assert labels is not None  # narrows type for pyright
             labels_packed_flat[seg_start:seg_start + s] = labels[i].long()
             # mask the segment-final effective token; pad tail stays at ignore_index
-            labels_packed_flat[seg_start + s - 1] = label_ignore_index
 
     psp = PackedSeqParams(
         cu_seqlens_q=cu_seqlens_q,

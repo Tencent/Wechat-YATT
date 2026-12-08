@@ -43,6 +43,83 @@ def get_advantage_clip_bounds(
     return None
 
 
+def count_advantage_clip_samples(
+    original_advantages: List[torch.Tensor],
+    advantages: List[torch.Tensor],
+    masks: List[torch.Tensor],
+) -> Tuple[int, int, int]:
+    """Count samples whose advantages were raised/lowered by clip bounds.
+
+    A sample counts if any masked response token differs after clamp:
+    lower clip raises values (``original < clipped``); upper clip lowers
+    them (``original > clipped``).
+
+    Parameters
+    ----------
+    original_advantages : list of torch.Tensor
+        Pre-clamp advantages, one tensor per sample.
+    advantages : list of torch.Tensor
+        Post-clamp advantages, same layout as ``original_advantages``.
+    masks : list of torch.Tensor
+        Response masks; dead / padded tokens (0) are ignored.
+
+    Returns
+    -------
+    tuple[int, int, int]
+        ``(n_lower_clipped, n_upper_clipped, n_samples)``.
+    """
+    assert len(original_advantages) == len(advantages) == len(masks)
+    n_lower = 0
+    n_upper = 0
+    for orig, clipped, mask in zip(original_advantages, advantages, masks, strict=True):
+        valid = mask.bool()
+        if not valid.any():
+            continue
+        n_lower += int((orig[valid] < clipped[valid]).any().item())
+        n_upper += int((orig[valid] > clipped[valid]).any().item())
+    return n_lower, n_upper, len(original_advantages)
+
+
+def align_token_level_tensors_to_logprobs(
+    tensors: List[torch.Tensor],
+    logprobs: List[torch.Tensor],
+    sequence_lengths: List[Union[int, torch.Tensor]],
+    truncate_head: bool,
+) -> List[torch.Tensor]:
+    """Align full-token tensors to the log-probability axis.
+
+    Full-token tensors have one entry per token (length ``S``), while
+    next-token log probabilities have length ``S - 1``. Inputs are shifted
+    according to ``truncate_head`` and then right-padded to the corresponding
+    log-probability length.
+    """
+    assert len(tensors) == len(logprobs) == len(sequence_lengths)
+
+    aligned = []
+    for tensor, logps, sequence_length in zip(tensors, logprobs, sequence_lengths, strict=True):
+        assert tensor.ndim == 1, f"expected a 1D token-level tensor, got {tensor.ndim}D"
+        assert logps.ndim == 1, f"expected 1D logprobs, got {logps.ndim}D"
+
+        sequence_length = int(sequence_length)
+        tensor_length = tensor.size(-1)
+        logprobs_length = logps.size(-1)
+
+        assert tensor_length == sequence_length, (
+            "token-level tensor must use the full, unpadded token axis: "
+            f"{tensor_length=} != {sequence_length=}"
+        )
+        tensor = tensor[1:] if truncate_head else tensor[:-1]
+
+        aligned.append(
+            torch.nn.functional.pad(
+                tensor,
+                (0, logprobs_length - tensor.size(-1)),
+                value=0,
+            ).contiguous()
+        )
+    return aligned
+
+
 def create_response_mask(
     values: List[torch.Tensor],
     prompt_lengths: List[torch.Tensor],

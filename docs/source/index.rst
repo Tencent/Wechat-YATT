@@ -21,8 +21,18 @@ G-Core is a scalable, simple, efficient, and production ready RL training librar
 
    gcore-uniq-feats-priv.md
    developer_guide.md
+   custom_loss_v4.md
+   dynamic_batch_train.md
    dump_metrics_v4.md
+   metrics.md
+   ce_token_compaction.md
+   fsdp2_grpo_linear_ce.md
+   dynamic_sampling.md
+   e2h.md
    logging.md
+   lora-peft.md
+   reproducibility.md
+   alignment.md
 
 .. toctree::
    :maxdepth: 1
@@ -51,9 +61,10 @@ G-Core is a scalable, simple, efficient, and production ready RL training librar
    :caption: Internal / 内部文档
 
    conf_align_priv.md
+   dynamic_batch_data_pipeline_design.md
+   transfer_queue.md
    newbie_priv.md
    throughput.md
    estimate_resource_priv.md
    pip_upload_priv.md
    vqa-align-priv.md
-

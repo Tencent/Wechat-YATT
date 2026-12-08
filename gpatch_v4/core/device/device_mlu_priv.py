@@ -21,12 +21,23 @@ class MluDeviceBackend(CudaDeviceBackend):
         return "mlu"
 
     @property
+    def kernel_device_name(self) -> str:
+        return "mlu_priv"
+
+    @property
     def dist_backend(self) -> str:
         return "cncl"
 
     @property
     def visible_devices_env_var(self) -> str:
         return "MLU_VISIBLE_DEVICES"
+
+    @property
+    def sync_param_offload(self) -> bool:
+        return False
+
+    def preprocess_before_build_sgl_engine(self) -> None:
+        return
 
 
 def initialize_device_backend():

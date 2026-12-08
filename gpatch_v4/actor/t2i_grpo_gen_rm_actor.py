@@ -142,7 +142,7 @@ class T2iGrpoGenRmActor(BaseActor, T2iTokenizerMixin):
             rm_idx=rm_idx,
             use_fast=infer_engine_config.use_fast_tokenizer,
             max_running_requests=infer_engine_config.max_running_requests,
-            load_format='auto',
+            load_format=infer_engine_config.load_format,
             log_level='info',
             allow_auto_truncate=infer_engine_config.allow_auto_truncate,
             enable_custom_logit_processor=False,
@@ -153,10 +153,13 @@ class T2iGrpoGenRmActor(BaseActor, T2iTokenizerMixin):
             sgl_mamba_full_memory_ratio=infer_engine_config.sgl_mamba_full_memory_ratio,
             sgl_mamba_scheduler_strategy=infer_engine_config.sgl_mamba_scheduler_strategy,
             sgl_enable_spec_v2=infer_engine_config.sgl_enable_spec_v2,
+            return_original_logprob=config.ppo.use_original_logprob,
+            model_override_args=infer_engine_config.model_override_args,
             apply_deterministic_mode=getattr(config.training, "apply_deterministic_mode", False),
             placement_type=config.placement_type,
             pg_bundle_indices=pg_bundle_indices,
             base_gpu_id=base_gpu_id,
+            **infer_engine_config.override_infer_engine_config,
         )
         self.setup_tokenizer(hf_model_path)
         self.setup_processor(hf_model_path)

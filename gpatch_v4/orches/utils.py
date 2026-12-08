@@ -10,6 +10,8 @@ import torch
 
 from gpatch_v4.core.device import get_visible_devices_env_var
 
+_DEFAULT_PROPAGATED_ENV_VALUES = {}
+
 # Refer to
 # https://github.com/ray-project/ray/blob/161849364a784442cc659fb9780f1a6adee85fce/python/ray/_private/accelerators/nvidia_gpu.py#L95-L96
 # https://github.com/ray-project/ray/blob/161849364a784442cc659fb9780f1a6adee85fce/python/ray/_private/accelerators/amd_gpu.py#L102-L103
@@ -30,12 +32,28 @@ NOSET_VISIBLE_DEVICES_ENV_VARS_LIST = [
 
 _PROPAGATE_ENV_KEYS = [
     "PYTHONPATH",
+    "LD_LIBRARY_PATH",
+    "LIBRARY_PATH",
     "CUDA_DEVICE_MAX_CONNECTIONS",
     "PYTORCH_CUDA_ALLOC_CONF",
+    "PYTHONDONTWRITEBYTECODE",
     "SGLANG_EMPTY_CACHE_INTERVAL",
-    "SGLANG_RETURN_ORIGINAL_LOGPROB",
     "GPATCH_EXTRA_PROPAGATE_ENV",
+    # deterministic mode
+    "NCCL_DETERMINISTIC",
+    "NCCL_ALGO",
+    "FLASH_ATTENTION_DETERMINISTIC",
+    "NVTE_ALLOW_NONDETERMINISTIC_ALGO",
+    "CUBLAS_WORKSPACE_CONFIG",
+    "GPATCH_DYN_CP_CHECK_A2A",
+    "GPATCH_DYN_CP_COMPARE_REROUTE",
+    "MEGATRON_NON_REENTRANT_RECOMPUTE",
 ]
+
+
+def get_propagated_env_value(key: str) -> str | None:
+    """Get a propagated environment value, including gcore defaults."""
+    return os.environ.get(key, _DEFAULT_PROPAGATED_ENV_VALUES.get(key))
 
 
 def build_actor_env_vars(extra_env_vars=None):
@@ -52,7 +70,7 @@ def build_actor_env_vars(extra_env_vars=None):
     if extra_propagate:
         extra_keys = [name.strip() for name in extra_propagate.split(",") if name.strip()]
     for key in (*_PROPAGATE_ENV_KEYS, *extra_keys):
-        val = os.environ.get(key)
+        val = get_propagated_env_value(key)
         if val is not None:
             env_vars[key] = val
     env_vars.update({name: "1" for name in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST})
@@ -117,7 +135,7 @@ def get_current_node_ip() -> str:
     Resolution order:
 
     1. ``__HOST_IP__`` environment variable
-    2. IP of the ``bond1`` network interface
+    2. IP of the ``bond1`` / ``bond0`` network interface
     3. IP of the ``eth0`` network interface
     4. ``127.0.0.1`` as last resort
 
@@ -129,7 +147,7 @@ def get_current_node_ip() -> str:
     if host_ip:
         return host_ip
 
-    for iface in ("bond1", "eth0"):
+    for iface in ("bond1", "bond0", "eth0"):
         try:
             addrs = netifaces.ifaddresses(iface)
             ipv4 = addrs.get(netifaces.AF_INET)

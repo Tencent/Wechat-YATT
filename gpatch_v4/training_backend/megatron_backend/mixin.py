@@ -4,6 +4,7 @@ from contextlib import contextmanager, nullcontext
 from functools import partial
 from typing import Any, Dict, List, Optional, Tuple
 
+import numpy as np
 import torch
 import torch.distributed
 import torch.distributed as dist
@@ -11,6 +12,7 @@ from einops import rearrange
 from transformers import AutoConfig, AutoTokenizer
 
 from megatron.core import mpu, tensor_parallel
+from megatron.core.datasets.data_schedule_utils import get_thd_partitioned_indices
 from megatron.core.distributed import finalize_model_grads
 from megatron.core.parallel_state import (
     get_pipeline_model_parallel_group,
@@ -18,6 +20,10 @@ from megatron.core.parallel_state import (
     is_pipeline_last_stage,
 )
 from megatron.core.pipeline_parallel import get_forward_backward_func
+from megatron.core.tensor_parallel.random import (
+    _get_all_rng_states,
+    _set_all_rng_states,
+)
 from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.transformer_block import get_num_layers_to_build
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -45,28 +51,46 @@ try:
 except:
     DSAIndexerLossLoggingHelper = None
 
-from gpatch_v4.configs.config import DpoConfig, OnPolicyDistillConfig
+from gpatch_v4.configs.config import (
+    DpoConfig,
+    EmbeddingConfig,
+    EmbeddingOffPolicyDistillConfig,
+    OnPolicyDistillConfig,
+    RewardConfig,
+)
 from gpatch_v4.configs.transformer_config import merge_core_transformer_config
 from gpatch_v4.core.mappings import all_gather_from_context_parallel_region
 from gpatch_v4.core.parallel_state import (
     cpu_group,
     get_last_rank,
+    get_model_parallel_group_gloo,
     is_last_rank,
     is_mp_and_cp_head,
     is_mp_head,
 )
 from gpatch_v4.core.smart_pad_helper import CatedSmartPadInferHelper, _sample_idx_key
 from gpatch_v4.training_backend.base_engine import BaseEngine
+from gpatch_v4.training_backend.loss import PolicyLossInput as PolicyLossInputV2
+from gpatch_v4.training_backend.loss import get_loss_fn
+from gpatch_v4.training_backend.loss.registry import finalize_histogram_metrics
 from gpatch_v4.training_backend.loss_factory import (
     FinetuneLossInput,
     PolicyLossInput,
     get_policy_loss_fn,
+    is_seq_mean_rl_loss_fn,
 )
 from gpatch_v4.training_backend.megatron_backend.checkpoint import (
+    _get_hf_save_path,
+    _load_adapter_from_hf_peft,
     bridge_save_hf,
+    get_dataloader_save_path,
     get_latest_checkpoint_folder,
     load_checkpoint,
     save_checkpoint,
+)
+from gpatch_v4.training_backend.megatron_backend.mcore_peft import (
+    apply_peft_pre_wrap_hook,
+    get_peft_cls,
 )
 from gpatch_v4.training_backend.megatron_backend.megatron_utils import (
     get_model_config,
@@ -75,6 +99,15 @@ from gpatch_v4.training_backend.megatron_backend.megatron_utils import (
 from gpatch_v4.training_backend.megatron_backend.model_forward import (
     gptmodel_pack_foward,
 )
+from gpatch_v4.training_backend.megatron_backend.optimizer import (
+    should_use_distributed_optimizer,
+)
+
+try:
+    from gpatch_v4.training_backend.megatron_backend.qat import qat_parameters_context
+except ImportError:
+    qat_parameters_context = None
+
 from gpatch_v4.training_backend.megatron_backend.router_replay_manager import (
     RouterReplay,
     RouterReplayAction,
@@ -93,24 +126,108 @@ from gpatch_v4.utils.common_utils import (
 )
 from gpatch_v4.utils.communication_utils import BroadcastUtils
 from gpatch_v4.utils.dynamic_cp_utils import (
-    RL_TOKEN_KEYS,
-    convert_rl_samples_to_dyn_cp_format,
-    get_batch_for_dyn_cp,
-    run_dyn_cp_schedule,
+    as_sequence_sample_mask,
+    build_grpo_compact_ce_mask_dyn_cp,
+    build_per_gid_fullseq_dump,
+    dynamic_cp_local_packed_token_count,
+    jagged_to_response_padded,
+    packed_to_jagged,
+    packed_to_response_padded,
+    reconstruct_dynamic_cp_packed_tensor,
+    reverse_and_collect_dump_metrics,
 )
+from gpatch_v4.utils.fwd_only_exec import split_microbatches_per_execution
 from gpatch_v4.utils.training_utils import (
+    build_grpo_compact_ce_mask,
     expand_rollout_batches,
     from_parallel_logits_to_logprobs,
     from_parallel_logits_to_opd_topk_logprobs,
+    from_parallel_logits_to_token_prob_and_rank,
     from_parallel_logits_to_topk_logprobs,
     get_batches_max_seqlen,
+    get_im_end_metrics_token_id,
     get_iterator_k_split_list,
     get_max_seqlen_within_dp,
     get_max_seqlen_within_ep,
     get_tensor_on_this_cp_rank,
+    logprobs_from_compact_ce,
+    logprobs_from_linear_ce,
     masked_mean,
+    opd_topk_logprobs_from_linear_ce,
     update_square_averaging_token_len,
 )
+
+
+def _cp_partition_mode_from_fwd_kwargs(fwd_kwargs: Optional[Dict[str, Any]]) -> str:
+    if not fwd_kwargs:
+        return "zigzag"
+    packed_seq_params = fwd_kwargs.get("packed_seq_params")
+    if packed_seq_params is None:
+        return "zigzag"
+    return getattr(packed_seq_params, "cp_partition_mode", None) or "zigzag"
+
+
+def build_megatron_bridge_ddp_config_dict(
+    *,
+    use_megatron_fsdp: bool,
+    override_ddp_config: dict[str, Any],
+    build_from_mbridge: bool,
+    wrap_with_ddp: bool,
+) -> dict[str, Any]:
+    ddp_config_dict = {"use_distributed_optimizer": True}
+    if use_megatron_fsdp:
+        assert wrap_with_ddp, "policy.use_megatron_fsdp=True requires policy.wrap_with_ddp=True."
+        assert not build_from_mbridge, (
+            "policy.use_megatron_fsdp=True requires training.build_from_mbridge=False "
+            "so the model is built through Megatron-Bridge."
+        )
+        ddp_config_dict.update(
+            {
+                "check_for_nan_in_grad": True,
+                "use_megatron_fsdp": True,
+                "data_parallel_sharding_strategy": "optim_grads_params",
+                "overlap_grad_reduce": True,
+            }
+        )
+    ddp_config_dict.update(override_ddp_config)
+    if use_megatron_fsdp:
+        assert ddp_config_dict["use_distributed_optimizer"] is True, (
+            "policy.use_megatron_fsdp=True requires use_distributed_optimizer=True."
+        )
+        assert ddp_config_dict["use_megatron_fsdp"] is True, (
+            "policy.use_megatron_fsdp=True requires ddp use_megatron_fsdp=True."
+        )
+        assert ddp_config_dict["data_parallel_sharding_strategy"] in {
+            "optim_grads_params",
+        }, "Unsupported Megatron-FSDP data_parallel_sharding_strategy."
+    return ddp_config_dict
+
+
+def build_megatron_bridge_provide_model_kwargs(
+    *,
+    wrap_with_ddp: bool,
+    ddp_config: Any,
+    use_megatron_fsdp: bool,
+) -> dict[str, Any]:
+    kwargs = {
+        "wrap_with_ddp": wrap_with_ddp,
+        "ddp_config": ddp_config,
+    }
+    if use_megatron_fsdp:
+        kwargs["use_megatron_fsdp"] = True
+        # Megatron-Bridge defaults this to True and then broadcasts DTensor
+        # parameters after FSDP wrapping. HF/checkpoint loading synchronizes
+        # weights later, so skip the init-time broadcast for Megatron-FSDP.
+        kwargs["data_parallel_random_init"] = False
+    return kwargs
+
+
+def get_megatron_bridge_weight_load_model(model: Any, *, use_megatron_fsdp: bool) -> Any:
+    # Keep the FSDP wrapper. Bridge.load_weights_hf_to_megatron detects
+    # FullyShardedDataParallel and calls install_optimized_model_weights()
+    # (main/DTensor buffer -> model_weight_buffer). Unwrapping skips that
+    # sync, so the first forward still sees random compute weights.
+    return model
 
 
 def log_freeze_status(model, *args, **kwargs):
@@ -158,6 +275,45 @@ def log_freeze_status(model, *args, **kwargs):
             rank=0,
         )
 
+    return model
+
+
+def set_mtp_trainable(model, trainable=False, **kwargs):
+    """Turn MTP parameter gradients on or off.
+
+    ``enable_mtp`` builds the module. ``online_mtp_sft`` decides whether those
+    weights train. Accepts one module or a pipeline-chunk list, plus the extra
+    keyword arguments mbridge passes to post-creation callbacks.
+
+    Parameters
+    ----------
+    model : torch.nn.Module or list
+    trainable : bool
+
+    Returns
+    -------
+    torch.nn.Module or list
+        The same object, so Megatron pre-wrap hooks keep the model list.
+    """
+    modules = model if isinstance(model, (list, tuple)) else [model]
+    for module in modules:
+        for mtp in _iter_mtp_modules(module):
+            mtp.requires_grad_(trainable)
+    return model
+
+
+def _iter_mtp_modules(model):
+    found = []
+    mtp = getattr(model, "mtp", None)
+    if mtp is not None:
+        found.append(mtp)
+    language_model = getattr(model, "language_model", None)
+    if language_model is not None:
+        language_mtp = getattr(language_model, "mtp", None)
+        if language_mtp is not None and language_mtp is not mtp:
+            found.append(language_mtp)
+    return found
+
 
 class BridgeUtilsMixin:
     def get_hf_mtp_num_layers(self, hf_config):
@@ -172,6 +328,22 @@ class BridgeUtilsMixin:
 
     def build_bridge(self, hf_model_path, override_transformer_config=None):
         cache_hf_metadata_files(hf_model_path, self.checkpoint_config.save_ckpt_path)
+        if self.training_config.return_hidden_states_for_ce:
+            # mbridge hidden+weight early-return; this does not select the SFT CE kernel.
+            if override_transformer_config is None:
+                override_transformer_config = {}
+            override_transformer_config['cross_entropy_loss_fusion'] = True
+            override_transformer_config['cross_entropy_fusion_impl'] = 'linear'
+            logging_rank0(
+                "Linear CE or compact CE: inject cross_entropy_loss_fusion=True, "
+                "cross_entropy_fusion_impl='linear' into override_transformer_config"
+            )
+
+        if self.config.training.apply_deterministic_mode:
+            if override_transformer_config is None:
+                override_transformer_config = {}
+            override_transformer_config['deterministic_mode'] = True
+
         if self.config.training.build_from_mbridge:
             return self.build_mbridge(hf_model_path, override_transformer_config)
         else:
@@ -196,9 +368,11 @@ class BridgeUtilsMixin:
         )
 
         config = get_model_config(model[0])
+        use_dist_opt = should_use_distributed_optimizer(self.config.optimizer)
         ddp_config = DistributedDataParallelConfig(
             grad_reduce_in_fp32=True,
-            use_distributed_optimizer=True,
+            use_distributed_optimizer=use_dist_opt,
+            **self.policy_config.override_ddp_config,
         )
 
         if ddp_config.bucket_size is None:
@@ -238,19 +412,19 @@ class BridgeUtilsMixin:
         self,
         bridge,
         hf_model_path,
-        load_weights_from_mbridge=False,
+        load_weights_from_bridge=False,
         model_type="model",
         wrap_with_ddp=True,
         build_value_model=False,
     ):
         if self.config.training.build_from_mbridge:
             return self.get_model_from_mbridge(
-                bridge, hf_model_path, load_weights_from_mbridge, model_type, wrap_with_ddp,
+                bridge, hf_model_path, load_weights_from_bridge, model_type, wrap_with_ddp,
                 build_value_model
             )
         else:
             return self.get_model_from_megatron_bridge(
-                bridge, hf_model_path, load_weights_from_mbridge, model_type, wrap_with_ddp,
+                bridge, hf_model_path, load_weights_from_bridge, model_type, wrap_with_ddp,
                 build_value_model
             )
 
@@ -327,12 +501,11 @@ class BridgeUtilsMixin:
         self,
         bridge,
         hf_model_path,
-        load_weights_from_mbridge=False,
+        load_weights_from_bridge=False,
         model_type="model",
         wrap_with_ddp=True,
         build_value_model=False,
     ):
-        from gpatch_v4.training_backend.megatron_backend.mcore_peft import get_peft_cls
         from gpatch_v4.training_backend.megatron_backend.megatron_bridge import (
             freeze_moe_router,
             freeze_multimodal,
@@ -366,42 +539,81 @@ class BridgeUtilsMixin:
                     freeze_vision_projection=self.config.training.freeze_projector,
                     freeze_audio_model=self.config.training.freeze_audio,
                     freeze_audio_qformer=self.config.training.freeze_qformer,
+                    freeze_audio_projection=self.config.training.freeze_projector,
                 )
             )
+        if self.config.training.enable_mtp and not self.config.training.online_mtp_sft:
+            post_model_creation_callbacks.append(partial(set_mtp_trainable, trainable=False))
         post_model_creation_callbacks.append(log_freeze_status)
 
-        peft_cls = get_peft_cls(
-            config=self.config,
+        self.peft = get_peft_cls(
+            policy_config=self.policy_config,
             bridge=bridge,
             provider=self.provider,
-            dtype=self.provider.params_dtype
+            dtype=self.provider.params_dtype,
         )
-        if peft_cls is not None:
-            #TODO： LORA
-            pass
         for callback in post_model_creation_callbacks:
             self.provider.register_pre_wrap_hook(callback)
+        if self.peft is not None:
+            self.provider.register_pre_wrap_hook(
+                partial(
+                    apply_peft_pre_wrap_hook,
+                    peft=self.peft,
+                    use_mbridge=False,
+                    check_lora_all_coverage=self.policy_config.lora.check_lora_all_coverage,
+                    verify_weight_consistency=self.policy_config.lora.verify_weight_consistency,
+                )
+            )
+
         ddp_config = None
         if wrap_with_ddp:
             from megatron.bridge.training.config import DistributedDataParallelConfig
-            ddp_config_dict = {"use_distributed_optimizer": True}
+            use_megatron_fsdp = self.policy_config.use_megatron_fsdp
+            ddp_config_dict = build_megatron_bridge_ddp_config_dict(
+                use_megatron_fsdp=use_megatron_fsdp,
+                override_ddp_config=self.policy_config.override_ddp_config,
+                build_from_mbridge=self.config.training.build_from_mbridge,
+                wrap_with_ddp=wrap_with_ddp,
+            )
+            use_dist_opt = should_use_distributed_optimizer(self.config.optimizer)
+            ddp_config_dict["use_distributed_optimizer"] = use_dist_opt
+
             ddp_config = DistributedDataParallelConfig(**ddp_config_dict)
             ddp_config.finalize()
 
         with profile_memory_and_time(f"get {model_type} from megatron_bridge", rank=0):
-            model = self.provider.provide_distributed_model(
+            provide_model_kwargs = build_megatron_bridge_provide_model_kwargs(
                 wrap_with_ddp=wrap_with_ddp,
                 ddp_config=ddp_config,
+                use_megatron_fsdp=self.policy_config.use_megatron_fsdp,
             )
+            if self.policy_config.use_megatron_fsdp:
+                provide_model_sig = inspect.signature(self.provider.provide_distributed_model)
+                assert "use_megatron_fsdp" in provide_model_sig.parameters, (
+                    "Megatron-Bridge provider.provide_distributed_model does not support "
+                    "use_megatron_fsdp. Please use a Megatron-Bridge version with Megatron-FSDP support."
+                )
+                provide_model_kwargs["use_megatron_fsdp"] = True
+            model = self.provider.provide_distributed_model(**provide_model_kwargs)
 
             tf_config = get_model_config(model[0] if isinstance(model, list) else model)
 
-            if load_weights_from_mbridge:
+            if load_weights_from_bridge:
                 logging_rank0(f"loading {model_type} weights from megatron_bridge {hf_model_path=}")
                 allowed_mismatched_params = []
-                bridge.load_hf_weights(
-                    model, hf_model_path, allowed_mismatched_params=allowed_mismatched_params
+                load_model = get_megatron_bridge_weight_load_model(
+                    model,
+                    use_megatron_fsdp=self.policy_config.use_megatron_fsdp,
                 )
+                bridge.load_hf_weights(
+                    load_model, hf_model_path, allowed_mismatched_params=allowed_mismatched_params
+                )
+
+            if self.peft is not None:
+                self.peft.set_params_to_save(model)
+                init_adapter = self.policy_config.lora.init_adapter_path
+                if init_adapter:
+                    _load_adapter_from_hf_peft(model, init_adapter, bridge=bridge)
 
         return model, tf_config
 
@@ -438,6 +650,10 @@ class BridgeUtilsMixin:
         extra_kwargs["finalize_model_grads_func"] = finalize_model_grads
         extra_kwargs["attention_backend"] = AttnBackend[self.config.training.attention_backend]
         extra_kwargs["variable_seq_lengths"] = True
+        extra_kwargs["dynamic_context_parallel"] = self.dist_config.dynamic_context_parallel
+        extra_kwargs["max_seqlen_per_dp_cp_rank"] = self.dist_config.max_seqlen_per_dp_cp_rank
+        extra_kwargs["min_dynamic_context_parallel_size"
+                    ] = self.dist_config.min_dynamic_context_parallel_size
         extra_kwargs["moe_token_dispatcher_type"] = self.config.training.moe_token_dispatcher_type
         extra_kwargs["moe_router_load_balancing_type"
                     ] = self.config.training.moe_router_load_balancing_type
@@ -481,16 +697,25 @@ class BridgeUtilsMixin:
         self,
         bridge,
         hf_model_path,
-        load_weights_from_mbridge=False,
+        load_weights_from_bridge=False,
         model_type="model",
         wrap_with_ddp=True,
         build_value_model=False,
     ):
         from gpatch_v4.training_backend.megatron_backend.mbridge import (
+            apply_freeze_unfreeze_patterns,
             freeze_moe_router,
             freeze_multimodal,
             make_value_model,
         )
+
+        # register extra bridge
+        # 1、预期 mcore 可能后面还有些修改， dsv4 mbridge 适配暂时放在 mcore extend model 目录里, 待时机合适再提PR 到 开源 repo
+        # 2、内部模型的 mbridge 适配放在 mcore extend model 目录里可能也是个不错的选择
+        try:
+            import megatron.core.extended_models
+        except:
+            pass
 
         kwargs = {}
         post_model_creation_callbacks = []
@@ -515,32 +740,88 @@ class BridgeUtilsMixin:
                     freeze_vision_projection=self.config.training.freeze_projector,
                     freeze_audio_model=self.config.training.freeze_audio,
                     freeze_audio_qformer=self.config.training.freeze_qformer,
+                    freeze_audio_projection=self.config.training.freeze_projector,
                 )
             )
+        if self.config.training.enable_mtp and not self.config.training.online_mtp_sft:
+            post_model_creation_callbacks.append(partial(set_mtp_trainable, trainable=False))
         post_model_creation_callbacks.append(log_freeze_status)
+
+        self.peft = get_peft_cls(
+            policy_config=self.policy_config,
+            bridge=bridge,
+            provider=None,
+            dtype=None,
+            use_mbridge=True,
+        )
 
         with profile_memory_and_time(f"get {model_type} from mbridge", rank=0):
             post_wrap_with_ddp = (
-                wrap_with_ddp and self.policy_config.post_wrap_with_ddp and
-                load_weights_from_mbridge
+                wrap_with_ddp and self.policy_config.post_wrap_with_ddp and load_weights_from_bridge
             )
+            # When PEFT is enabled, always defer DDP wrapping so we can
+            # load base weights first, then inject adapters, then wrap.
+            post_wrap_with_ddp = post_wrap_with_ddp or (self.peft is not None and wrap_with_ddp)
+            # ddp wrap 之后，不能再 freeze/unfreeze 参数，所以需要提前判断是否需要 freeze/unfreeze 参数了
+            has_freeze_patterns = bool(
+                self.policy_config.freeze_patterns or self.policy_config.unfreeze_patterns
+            )
+            post_wrap_with_ddp = post_wrap_with_ddp or (wrap_with_ddp and has_freeze_patterns)
+            # mbridge DDP defaults to use_distributed_optimizer=True; defer wrap so we can
+            # set it False for layer-wise emerging optimizers (needs all-reduce).
+            if wrap_with_ddp and not should_use_distributed_optimizer(self.config.optimizer):
+                post_wrap_with_ddp = True
+            # mbridge defaults this to True and broadcasts DP params at wrap;
+            # pass GCore's flag (default False) so HF-load jobs skip that collective.
             model = bridge.get_model(
                 bf16=True,
                 wrap_with_ddp=wrap_with_ddp and not post_wrap_with_ddp,
+                data_parallel_random_init=self.config.training.data_parallel_random_init,
+                ddp_config=self.policy_config.override_ddp_config,
                 **kwargs,
             )
-            if load_weights_from_mbridge:
+            if load_weights_from_bridge:
                 logging_rank0(f"loading {model_type} weights from mbridge {hf_model_path=}")
                 bridge.load_weights(model, hf_model_path, memory_efficient=True)
             else:
                 bridge.safetensor_io = bridge._get_safetensor_io(hf_model_path)
+
+            if self.peft is not None:
+
+                for model_chunk in model:
+                    apply_peft_pre_wrap_hook(
+                        model_chunk,
+                        peft=self.peft,
+                        use_mbridge=True,
+                        check_lora_all_coverage=self.policy_config.lora.check_lora_all_coverage,
+                        verify_weight_consistency=self.policy_config.lora.verify_weight_consistency,
+                    )
+                init_adapter = self.policy_config.lora.init_adapter_path
+                if init_adapter:
+                    _load_adapter_from_hf_peft(model, init_adapter, bridge=bridge)
+
+            if self.policy_config.freeze_patterns or self.policy_config.unfreeze_patterns:
+                for model_chunk in model:
+                    apply_freeze_unfreeze_patterns(
+                        model_chunk,
+                        freeze_patterns=self.policy_config.freeze_patterns,
+                        unfreeze_patterns=self.policy_config.unfreeze_patterns,
+                    )
+
+            if (
+                self.config.training.enable_mtp and not self.config.training.online_mtp_sft and
+                (self.peft is not None or has_freeze_patterns)
+            ):
+                # PEFT and unfreeze patterns must not re-enable load-only MTP parameters.
+                set_mtp_trainable(model, trainable=False)
+
             if post_wrap_with_ddp:
                 model = self.wrap_mbridge_model_with_ddp(model)
         return model, bridge.config
 
 
 class CheckpointMixin:
-    def save_checkpoint(self, global_step: int):
+    def save_checkpoint(self, global_step: int, dataloader=None):
         override_tokenizer_special_token = None
 
         if len(self.config.checkpoint.override_tokenizer_special_token) > 0:
@@ -559,7 +840,47 @@ class CheckpointMixin:
             global_step,
             self.bridge,
             override_tokenizer_special_token=override_tokenizer_special_token,
+            peft=getattr(self, "peft", None),
+            use_megatron_fsdp=self.policy_config.use_megatron_fsdp,
         )
+        self._save_dataloader_state(global_step, dataloader)
+
+    def _save_dataloader_state(self, global_step: int, dataloader=None):
+        """Persist savable dataloader state under the checkpoint root.
+
+        Writes ``{save_ckpt_path}/dataloader/iter_XXXXXXX/dp_rank_YYY.pt``.
+
+        Only the MP+CP head of each DP group writes: TP/PP/CP ranks share the
+        same ``dp_rank`` and would otherwise race on the same file. Restore
+        still loads that file on every rank in the DP group.
+
+        No-op when ``dataloader`` is None or does not implement ``save_state``.
+        """
+        if dataloader is None or not hasattr(dataloader, "save_state"):
+            return
+        if not is_mp_and_cp_head():
+            return
+        save_ckpt_path = self.config.checkpoint.save_ckpt_path
+        if not save_ckpt_path:
+            return
+        dp_rank = mpu.get_data_parallel_rank()
+        out_dir, state_path = get_dataloader_save_path(self.config.checkpoint, global_step, dp_rank)
+        assert out_dir is not None and state_path is not None, f"get_dataloader_save_path failed"
+        os.makedirs(out_dir, exist_ok=True)
+        state = dataloader.save_state()
+        # Megatron / ``energon checkpoint redist`` expect
+        # ``{"dataloader_state_dict": SavableDataLoaderState}``. Our Energon
+        # wrapper also carries lightweight ``checkpoint_metadata``; keep that
+        # beside the official key so redist can ignore it.
+        if isinstance(state, dict) and "loader_state" in state:
+            save_obj = {
+                "dataloader_state_dict": state["loader_state"],
+                "gcore_checkpoint_metadata": state.get("checkpoint_metadata") or {},
+            }
+        else:
+            save_obj = {"dataloader_state_dict": state}
+        torch.save(save_obj, state_path)
+        logging_rank0(f"saved dataloader state to {state_path}")
 
     def convert_to_hf_checkpoint(self):
         assert not self.checkpoint_config.skip_save_mcore_model, f"the model weight not save in checkpoint"
@@ -573,7 +894,7 @@ class CheckpointMixin:
         self.model, tf_config = self.get_model_from_mbridge(
             self.bridge,
             self.policy_config.hf_model_path,
-            load_weights_from_mbridge=False,
+            load_weights_from_bridge=False,
             model_type=f"policy model",
             wrap_with_ddp=self.policy_config.wrap_with_ddp,
         )
@@ -613,9 +934,10 @@ class RouterReplayMixin:
         ) if self.config.training.moe_router_replay else nullcontext()
         return ctx
 
-    def get_cur_cp_tp_index(self, index):
+    def get_cur_cp_tp_index(self, index, *, dynamic_cp: bool = False):
         config = self.get_mcore_config()
-        if config.context_parallel_size > 1:
+        # 这里其实可以不加这个判断的，但是为了稳妥还是加上了，dynamic cp 的恒为 cp size == 1
+        if not dynamic_cp and config.context_parallel_size > 1:
             index = get_tensor_on_this_cp_rank(index, seq_dim=0)
         if config.sequence_parallel and config.tensor_model_parallel_size > 1:
             index = index.view(config.tensor_model_parallel_size,
@@ -623,23 +945,46 @@ class RouterReplayMixin:
         return index
 
     @torch.no_grad()
-    def prepare_for_router_replay(self, batches: List[Dict[str, Any]], seqlen: int):
+    def prepare_for_router_replay(
+        self,
+        batches: List[Dict[str, Any]],
+        seqlen: int,
+        *,
+        packed_thd: bool = False,
+    ):
         config = self.get_mcore_config()
         num_layer = get_num_layers_to_build(config)
         offset = get_transformer_layer_offset(config)
-        full_index = torch.arange(seqlen, device="cuda").long()
         routed_experts = []
         for batch in batches:
             # seq, layer, experts
             routed_experts_batch = batch["routed_experts"]
-            # real seqlen of the request before padding - 1, last token is not calculated by inference engine (hence no router), neither by train engine for loss
-            seq_batch = routed_experts_batch.shape[0] - 1
-            # index = full_index[:seq_batch] + some kind of random router padding
-            index = (
-                full_index + (full_index // seq_batch) * 6 * mpu.get_data_parallel_rank()
-            ) % seq_batch
-            # support cp and sequence_parallel
-            index = self.get_cur_cp_tp_index(index)
+            assert routed_experts_batch.ndim == 3, (
+                f"routed_experts must be [seq, layer, topk], got "
+                f"{routed_experts_batch.shape=}"
+            )
+            if packed_thd:
+                # Dynamic CP already applied the exact THD partition index in
+                # grpo_train_with_dynamic_cp. Only TP sequence parallel remains.
+                assert len(batches) == 1, "packed THD replay expects one packed microbatch"
+                assert routed_experts_batch.shape[0] == seqlen, (
+                    "packed THD replay must already match the local token shard: "
+                    f"{routed_experts_batch.shape[0]=} != {seqlen=}"
+                )
+                index = torch.arange(seqlen, device="cuda").long()
+                index = self.get_cur_cp_tp_index(index, dynamic_cp=True)
+            else:
+                full_index = torch.arange(seqlen, device="cuda").long()
+                # real seqlen of the request before padding - 1, last token is not
+                # calculated by inference engine (hence no router), nor by train loss.
+                seq_batch = routed_experts_batch.shape[0] - 1
+                assert seq_batch > 0
+                # index = full_index[:seq_batch] + some kind of random router padding
+                index = (
+                    full_index + (full_index // seq_batch) * 6 * mpu.get_data_parallel_rank()
+                ) % seq_batch
+                # support fixed CP and sequence_parallel
+                index = self.get_cur_cp_tp_index(index)
             routed_experts_truncated = routed_experts_batch[:, offset:offset + num_layer]
             routed_experts_truncated = routed_experts_truncated.cuda(non_blocking=True)
             routed_experts_padded = routed_experts_truncated[index]
@@ -659,9 +1004,22 @@ class RouterReplayMixin:
 
         self.get_router_replay_manager().append_micro_batch(layers_routered_experts)
 
-    def maybe_prepare_for_router_replay(self, batches: List[Dict[str, Any]], seqlen: int):
+    def maybe_prepare_for_router_replay(
+        self,
+        batches: List[Dict[str, Any]],
+        seqlen: int,
+        *,
+        packed_thd: bool = False,
+    ):
         if self.get_router_replay_manager().enabled:
-            self.prepare_for_router_replay(batches, seqlen)
+            if packed_thd:
+                assert len(batches) == 1, "packed THD replay expects one packed microbatch"
+                routed_experts = batches[0].get("routed_experts")
+                assert routed_experts is not None, ("packed THD replay requires routed_experts")
+                # Qwen3-VL keeps input tokens global so vision embeddings can be
+                # constructed, but its router stream is already CP-local.
+                seqlen = routed_experts.shape[0]
+            self.prepare_for_router_replay(batches, seqlen, packed_thd=packed_thd)
 
     def router_replay_pre_forward(self):
         """"
@@ -702,12 +1060,103 @@ class RouterReplayMixin:
             self.config.training.moe_router_replay = moe_router_replay
 
 
+def _gather_and_unpack_contiguous_thd_logprobs(
+    local_logprobs: torch.Tensor,
+    packed_seq_params,
+    output_width: int,
+) -> torch.Tensor:
+    """Restore fixed-width per-sample log-probs from contiguous CP THD shards."""
+    cp_group = mpu.get_context_parallel_group()
+    gathered_logprobs = [torch.empty_like(local_logprobs) for _ in range(cp_group.size())]
+    dist.all_gather(gathered_logprobs, local_logprobs.contiguous(), group=cp_group)
+    packed_logprobs = torch.cat(gathered_logprobs, dim=1)
+
+    cu_seqlens = packed_seq_params.cu_seqlens_q
+    cu_seqlens_padded = packed_seq_params.cu_seqlens_q_padded
+    assert cu_seqlens is not None and cu_seqlens_padded is not None
+    per_sample_logprobs = packed_logprobs.new_zeros(cu_seqlens.numel() - 1, output_width)
+    for sample_idx, (logical_start, logical_end, physical_start) in enumerate(
+        zip(cu_seqlens[:-1], cu_seqlens[1:], cu_seqlens_padded[:-1], strict=True)
+    ):
+        sample_length = min(int(logical_end.item()) - int(logical_start.item()), output_width)
+        start = int(physical_start.item())
+        per_sample_logprobs[sample_idx, :sample_length] = packed_logprobs[0, start:start +
+                                                                          sample_length]
+    return per_sample_logprobs
+
+
 class ForwardStepMixin(RouterReplayMixin):
     @property
     def calc_per_token_loss(self) -> bool:
         """Whether per-token gradient normalization is enabled."""
         model = self.model[0] if isinstance(self.model, list) else self.model
         return get_model_config(model).calculate_per_token_loss
+
+    def get_logprob_temperature(self) -> float:
+        """Temperature for actor/ref logprob recomputation.
+
+        When ``ppo.use_original_logprob`` is True (default), the sampler
+        returns pre-temperature logprobs, so actor/ref recompute with
+        temperature=1.0. When False, recompute with the sampler generate
+        temperature so both logprobs live on the same (post-temperature)
+        scale for importance sampling.
+        """
+        ppo = getattr(self.config, "ppo", None)
+        if ppo is None or ppo.use_original_logprob:
+            return 1.0
+        sampler = getattr(self.config, "sampler", None)
+        if sampler is not None:
+            engines = sampler.infer_engine_configs
+            if engines:
+                generate_params = engines[0].generate_params
+                assert float(
+                    generate_params.temperature
+                ) > 0, f"temperature must be positive, got {generate_params.temperature}"
+                return float(generate_params.temperature)
+        return 1.0
+
+    def get_im_end_metrics(
+        self,
+        parallel_logits: torch.Tensor,
+        target: torch.Tensor,
+        response_mask: torch.Tensor,
+        *,
+        ignore_cp: bool = False,
+    ) -> Dict[str, torch.Tensor]:
+        if not self.config.training.im_end_metrics_enable:
+            return {}
+
+        im_end_token_id = get_im_end_metrics_token_id(self.tokenizer)
+        im_end_prob, im_end_rank = from_parallel_logits_to_token_prob_and_rank(
+            vocab_parallel_logits=parallel_logits,
+            token_id=im_end_token_id,
+            ignore_cp=ignore_cp,
+        )
+        im_end_prob = im_end_prob[:, :-1].contiguous()
+        im_end_rank = im_end_rank[:, :-1].contiguous()
+
+        mask_bool = response_mask.to(device=im_end_prob.device).bool()
+        target_ids = target.roll(shifts=-1, dims=-1)[:, :-1].to(device=im_end_prob.device)
+        nl_mask = mask_bool & (target_ids != im_end_token_id)
+
+        metrics = {}
+        metric_values = {
+            "p_mean": im_end_prob,
+            "p_top1": (im_end_rank < 1).to(torch.float32),
+            "p_top5": (im_end_rank < 5).to(torch.float32),
+            "p_top50": (im_end_rank < 50).to(torch.float32),
+        }
+        mask_float = mask_bool.to(torch.float32)
+        nl_mask_float = nl_mask.to(torch.float32)
+        for suffix, values in metric_values.items():
+            metrics[f"eos/im_end/{suffix}"] = torch.stack(
+                [(values * mask_float).sum(), mask_float.sum()]
+            )
+            metrics[f"eos/im_end/{suffix}_NL"] = torch.stack(
+                [(values * nl_mask_float).sum(),
+                 nl_mask_float.sum()]
+            )
+        return metrics
 
     def _aggregate_metrics(
         self,
@@ -742,6 +1191,7 @@ class ForwardStepMixin(RouterReplayMixin):
         inference_only=True,
         compute_topk: bool = False,
         gather_target_ids_key: str = None,
+        return_per_token_entropy: bool = False,
     ):
         """
         Args:
@@ -753,7 +1203,14 @@ class ForwardStepMixin(RouterReplayMixin):
                 (used by ref / teacher on ``stu_topk_ids``).
 
         设置 top-K 相关参数时，返回 dict 而非单个 tensor。
+        当 Linear CE 或 compact CE 启用时，直接从 hidden states 计算 logprobs。
         """
+        if self.training_config.return_hidden_states_for_ce:
+            assert not compute_topk, (
+                "Linear CE and compact CE 不支持 compute_topk（dynamic top-K 需完整 logits）；"
+                "gather_target_ids_key（已知 ids gather）走 opd_topk_logprobs_from_linear_ce 融合路径"
+            )
+
         def log_prob_output_only_func(seq_len, dataloader_iter, model):
             # for r3
             with self.router_replay_step_ctx():
@@ -764,68 +1221,425 @@ class ForwardStepMixin(RouterReplayMixin):
                     log(f"{self.batch_log_str} {self.batch_iters:8d}/{self.total_iters:8d}", rank=0)
                 # for r3
                 self.maybe_prepare_for_router_replay(batches, seq_len)
+                use_thd_pack = (
+                    self.policy_config.ppo_pack_seq and
+                    not self.dist_config.dynamic_context_parallel and
+                    not self.policy_config.smart_pad_infer
+                )
                 model_fwd_args = self.prepare_data.model_forward_only(
                     batches,
                     seq_len,
                     self.tokenizer.pad_token_id,
                     pad_with_random_token=self.config.training.moe_pad_with_random_tokens,
                     vocab_size=self.vocab_size,
+                    ppo_pack_seq=use_thd_pack,
                 )
                 target = model_fwd_args.pop("target")
+                packed_seq_params = model_fwd_args.get("packed_seq_params")
 
-                output_tensor = model(**model_fwd_args)
+                # Protocol flags injected by model_forward_only implementations that
+                # pre-pack inputs into THD format with contiguous CP slicing (e.g.
+                # DeepseekV4PrepareDataForwardLLM._model_forward_only_mcore_thd).
+                #
+                # _logprob_ignore_cp=True
+                #   The caller has already CP-sliced target contiguously; skip
+                #   from_parallel_logits_to_logprobs' internal CP reorder/slice/gather.
+                #
+                # _logprob_pre_shifted=True
+                #   target is already next-token shifted (tok[1:]); skip the internal
+                #   roll(-1) and trailing [:, :-1] truncation.
+                #
+                # _logprob_contiguous_gather=True
+                #   After computing local logprobs [1, T/cp], perform an explicit
+                #   contiguous all-gather (dist.all_gather + torch.cat) to reconstruct
+                #   [1, T].  This differs from Megatron's zigzag all_gather_from_cp.
+                #
+                _logprob_ignore_cp = model_fwd_args.pop("_logprob_ignore_cp", False)
+                _logprob_pre_shifted = model_fwd_args.pop("_logprob_pre_shifted", False)
+                _logprob_contiguous_gather = model_fwd_args.pop("_logprob_contiguous_gather", False)
+                if _logprob_contiguous_gather:
+                    assert packed_seq_params is not None, (
+                        "contiguous THD logprobs require packed_seq_params"
+                    )
+
+                use_linear_ce = self.training_config.use_linear_ce
+                fp32_output = not self.training_config.return_hidden_states_for_ce
+                if use_thd_pack:
+                    # Static ppo_pack_seq path unpacks to BSHD logits; Linear CE
+                    # and compact CE are not wired here yet (same as grpo_train).
+                    assert not self.training_config.return_hidden_states_for_ce, "暂不支持"
+                    seq_lens = torch.stack([b["sequence_lengths"]
+                                            for b in batches]).cuda(non_blocking=True)
+                    pack_batch = {"sequence_lengths": seq_lens}
+                    model_output = gptmodel_pack_foward(
+                        unwrap_model(model), pack_batch, model_fwd_args, self.config
+                    )
+                else:
+                    model_output = model(**model_fwd_args, fp32_output=fp32_output)
+
+                ce_compaction_mask = None
+                if self.training_config.ce_compaction:
+                    # Per-sample rollout → [B, S-1]; train_step later uses batch["mask"].
+                    ce_compaction_mask = build_grpo_compact_ce_mask(batches, target)
 
                 if self.config.training.forward_clear_memory and \
                    self.batch_iters % self.config.training.forward_clear_memory_interval == 0:
                     logging_rank0(f"clear memory in forward only {self.batch_iters=}")
                     clear_memory()
 
-                if isinstance(output_tensor, tuple):
-                    output_tensor = output_tensor[0]
-                assert isinstance(output_tensor, torch.Tensor)
+                if isinstance(model_output, tuple):
+                    model_output = model_output[0]
+                if self.training_config.return_hidden_states_for_ce and mpu.is_pipeline_last_stage(
+                ):
+                    assert isinstance(model_output, dict)
+                    assert model_output["hidden_states"].dtype == torch.bfloat16
+                    linear_ce_output = model_output
+                    model_output = model_output["hidden_states"]
+                else:
+                    assert isinstance(model_output, torch.Tensor)
 
-                def id_func(output_tensor, non_loss_data=True):
-                    # TODO(@nrwu): 检查 sp 情况下，此处 output tensor shape 是否应该是 [b, s, v//tp] ？
-                    if compute_topk or gather_target_ids_key is not None:
-                        output_tensor_for_topk = output_tensor.clone()
-                    logprobs = from_parallel_logits_to_logprobs(
-                        vocab_parallel_logits=output_tensor,
-                        target=target,
-                        inference_only=inference_only
-                    )
-                    if not compute_topk and gather_target_ids_key is None:
+                def id_func(model_output, non_loss_data=True):
+                    logprob_temperature = self.get_logprob_temperature()
+                    if use_linear_ce:
+                        linear_ce_result = logprobs_from_linear_ce(
+                            linear_ce_backend=self.training_config.linear_ce_backend,
+                            linear_ce_output=linear_ce_output,
+                            target=target,
+                            ignore_cp=_logprob_ignore_cp,
+                            pre_shifted=_logprob_pre_shifted,
+                            mask=ce_compaction_mask,
+                            return_entropy=return_per_token_entropy,
+                            temperature=logprob_temperature,
+                            token_compaction=self.training_config.ce_compaction,
+                        )
+                        if return_per_token_entropy:
+                            logprobs, _, per_token_entropy = linear_ce_result
+                        else:
+                            logprobs = linear_ce_result
+                    elif self.training_config.ce_compaction:
+                        compact_ce_result = logprobs_from_compact_ce(
+                            linear_ce_output=linear_ce_output,
+                            target=target,
+                            mask=ce_compaction_mask,
+                            ignore_cp=_logprob_ignore_cp,
+                            pre_shifted=_logprob_pre_shifted,
+                            return_entropy=return_per_token_entropy,
+                            temperature=logprob_temperature,
+                        )
+                        if return_per_token_entropy:
+                            logprobs, _, per_token_entropy = compact_ce_result
+                        else:
+                            logprobs = compact_ce_result
+                    else:
+                        # TODO(@nrwu): 检查 sp 情况下，此处 output tensor shape 是否应该是 [b, s, v//tp] ？
+                        if compute_topk or gather_target_ids_key is not None:
+                            output_tensor_for_topk = model_output.clone()
+                        logprobs = from_parallel_logits_to_logprobs(
+                            vocab_parallel_logits=model_output,
+                            target=target,
+                            inference_only=inference_only,
+                            ignore_cp=_logprob_ignore_cp or use_thd_pack,
+                            pre_shifted=_logprob_pre_shifted,
+                            temperature=logprob_temperature,
+                            # thd pack already gathers logits across CP back to full
+                            # [b, s, v//tp]; skip the per-CP slice/gather here (mirrors
+                            # the training forward at grpo_train).
+                        )
+                        if return_per_token_entropy:
+                            _, per_token_entropy = vocab_parallel_entropy(model_output.float())
+                    if not compute_topk and gather_target_ids_key is None and not return_per_token_entropy:
+                        if _logprob_contiguous_gather:
+                            logprobs = _gather_and_unpack_contiguous_thd_logprobs(
+                                logprobs, packed_seq_params, seq_len - 1
+                            )
                         return logprobs
 
+                    # thd is not supported yet for the logic below
+                    assert not _logprob_ignore_cp
+                    assert not _logprob_pre_shifted
+                    assert not _logprob_contiguous_gather
+
                     result = {"logprobs": logprobs}
+                    if return_per_token_entropy:
+                        result["prev_per_token_entropy"] = per_token_entropy
                     if compute_topk:
                         topk_logprobs, topk_token_ids = from_parallel_logits_to_topk_logprobs(
                             vocab_parallel_logits=output_tensor_for_topk,
                             topk=getattr(self.ppo_config, "log_prob_top_k", 0),
+                            ignore_cp=use_thd_pack,
+                            temperature=logprob_temperature,
                         )
                         result["topk_logprobs"] = topk_logprobs[:, :-1].contiguous()
-                        result["topk_ids"] = topk_token_ids[:, :-1].contiguous()
+                        result["topk_ids"] = topk_token_ids[:, :-1].to(torch.int32).contiguous()
                     if gather_target_ids_key is not None:
                         # 将各 sample 的 [S_i-1, K] ids pad 到 [B, seq_len, K]，超出部分填 0。
                         per_sample = [b[gather_target_ids_key] for b in batches]
                         k_dim = per_sample[0].shape[-1]
+                        batch_size = target.shape[0]
+                        ids_device = target.device
                         padded_ids = torch.zeros(
-                            (output_tensor.shape[0], seq_len, k_dim),
+                            (batch_size, seq_len, k_dim),
                             dtype=torch.long,
-                            device=output_tensor.device,
+                            device=ids_device,
                         )
                         for i, ids in enumerate(per_sample):
                             li = min(ids.shape[0], seq_len)
-                            padded_ids[i, :li] = ids[:li].to(output_tensor.device, dtype=torch.long)
-                        gather_lp = from_parallel_logits_to_opd_topk_logprobs(
-                            vocab_parallel_logits=output_tensor_for_topk,
-                            target_ids=padded_ids,
-                        )
+                            padded_ids[i, :li] = ids[:li].to(ids_device, dtype=torch.long)
+                        if use_linear_ce:
+                            gather_lp = opd_topk_logprobs_from_linear_ce(
+                                linear_ce_backend=self.training_config.linear_ce_backend,
+                                linear_ce_output=linear_ce_output,
+                                target_ids=padded_ids,
+                                ignore_cp=False,
+                                temperature=logprob_temperature,
+                            )
+                        else:
+                            gather_lp = from_parallel_logits_to_opd_topk_logprobs(
+                                vocab_parallel_logits=output_tensor_for_topk,
+                                target_ids=padded_ids,
+                                ignore_cp=use_thd_pack,
+                                temperature=logprob_temperature,
+                            )
                         result["gather_logprobs"] = gather_lp[:, :-1].contiguous()
                     return result
 
-                return output_tensor, id_func
+                return model_output, id_func
 
         return partial(log_prob_output_only_func, seq_len)
+
+    def get_logprob_output_only_func_dynamic_cp(self, seqlen):
+        """Forward step func for dynamic CP path (THD packed format).
+
+        Compatible with Megatron's ``forward_backward_func``, enabling PP support
+        and progress logging. Each microbatch is a pre-packed Dict[str, Tensor]
+        from ``rl_reroute_data_for_dynamic_cp``.
+        """
+        def log_prob_output_only_func_dynamic_cp(seqlen, dataloader_iter, model):
+            with self.router_replay_step_ctx():
+                mb_data = next(dataloader_iter)
+
+                self.batch_iters += 1
+                if self.total_iters > 0 and torch.distributed.get_rank() == 0:
+                    log(
+                        f"{self.batch_log_str} {self.batch_iters:8d}/{self.total_iters:8d}",
+                        rank=0,
+                    )
+
+                mb_copy = dict(mb_data)
+                batch, fwd_kwargs = self.prepare_data.grpo_train_with_dynamic_cp(
+                    [mb_copy],
+                    seqlen=seqlen,
+                    pad_token_id=self.tokenizer.pad_token_id,
+                    ppo_pack_seq=self.policy_config.ppo_pack_seq,
+                    pad_with_random_token=self.config.training.moe_pad_with_random_tokens,
+                    vocab_size=self.vocab_size,
+                )
+                cp_partition_mode = _cp_partition_mode_from_fwd_kwargs(fwd_kwargs)
+                self.maybe_prepare_for_router_replay(
+                    [batch],
+                    batch["tokens"].shape[-1],
+                    packed_thd=True,
+                )
+
+                ce_compaction_mask = None
+                if self.training_config.ce_compaction:
+                    # Packed [1, T] → this rank's [1, T_local], matching local hidden/target.
+                    ce_compaction_mask = build_grpo_compact_ce_mask_dyn_cp(
+                        batch,
+                        batch["target"],
+                        cp_partition_mode=cp_partition_mode,
+                    )
+                fp32_output = not self.training_config.return_hidden_states_for_ce
+                model_output = model(**fwd_kwargs, fp32_output=fp32_output)
+                if isinstance(model_output, tuple):
+                    model_output = model_output[0]
+
+                if self.training_config.return_hidden_states_for_ce and mpu.is_pipeline_last_stage(
+                ):
+                    assert isinstance(model_output, dict)
+                    linear_ce_output = model_output
+                    model_output = model_output["hidden_states"]
+                else:
+                    if mpu.is_pipeline_last_stage():
+                        assert isinstance(model_output, torch.Tensor)
+
+            def id_func(model_output, non_loss_data=True):
+                target = batch["target"]
+                logprob_temperature = self.get_logprob_temperature()
+                if self.training_config.use_linear_ce:
+                    logprobs = logprobs_from_linear_ce(
+                        linear_ce_backend=self.training_config.linear_ce_backend,
+                        linear_ce_output=linear_ce_output,
+                        target=target,
+                        ignore_cp=True,
+                        pre_shifted=True,
+                        temperature=logprob_temperature,
+                        mask=ce_compaction_mask,
+                        token_compaction=self.training_config.ce_compaction,
+                    )
+                elif self.training_config.ce_compaction:
+                    logprobs = logprobs_from_compact_ce(
+                        linear_ce_output=linear_ce_output,
+                        target=target,
+                        mask=ce_compaction_mask,
+                        ignore_cp=True,
+                        pre_shifted=True,
+                        temperature=logprob_temperature,
+                    )
+                else:
+                    logprobs = from_parallel_logits_to_logprobs(
+                        vocab_parallel_logits=model_output.float(),
+                        target=target,
+                        ignore_cp=True,
+                        pre_shifted=True,
+                        temperature=logprob_temperature,
+                    )
+
+                # Reassemble from CP shards if local_cp_size > 1.
+                lcp = batch.get("local_cp_size")
+                lcp_val = lcp.item() if isinstance(lcp, torch.Tensor) else int(lcp)
+                if lcp_val > 1:
+                    cp_group = mpu.get_dynamic_data_context_parallel_groups(group_size=lcp_val)
+                    total_tokens = mb_data["tokens"].size(0)
+                    if cp_partition_mode == "contiguous":
+                        gathered = [torch.empty_like(logprobs) for _ in range(lcp_val)]
+                        torch.distributed.all_gather(
+                            gathered, logprobs.contiguous(), group=cp_group
+                        )
+                        logprobs = torch.cat(gathered, dim=1)
+                        assert logprobs.size(1) == total_tokens
+                    else:
+                        cp_rank = cp_group.rank()
+                        index = get_thd_partitioned_indices(
+                            mb_data["cu_seqlens_padded"], total_tokens, lcp_val, cp_rank
+                        )
+                        full_lp = torch.zeros(
+                            1, total_tokens, device=logprobs.device, dtype=logprobs.dtype
+                        )
+                        full_lp.scatter_(1, index.unsqueeze(0), logprobs)
+                        torch.distributed.all_reduce(
+                            full_lp, group=cp_group, op=torch.distributed.ReduceOp.SUM
+                        )
+                        logprobs = full_lp
+
+                # Split packed logprobs back to per-sample tensors.
+                cu_seqlens = mb_data["cu_seqlens"]
+                cu_seqlens_padded = mb_data["cu_seqlens_padded"]
+                num_samples = cu_seqlens.shape[0] - 1
+                results = []
+                logprobs_flat = logprobs.squeeze(0)
+                for s_idx in range(num_samples):
+                    pad_start = cu_seqlens_padded[s_idx].item()
+                    orig_len = cu_seqlens[s_idx + 1].item() - cu_seqlens[s_idx].item()
+                    results.append(logprobs_flat[pad_start:pad_start + orig_len])
+                return results
+
+            return model_output, id_func
+
+        return partial(log_prob_output_only_func_dynamic_cp, seqlen)
+
+    def get_hidden_state_only_func_dynamic_cp(self, seqlen):
+        """Forward-only hidden-state step for packed SFT dynamic CP.
+
+        Reconstructs CP shards back to packed full length, then splits per
+        sample to original token order ``[orig_len, H]``.
+        """
+        def hidden_state_only_func_dynamic_cp(seqlen, dataloader_iter, model):
+            with self.router_replay_step_ctx():
+                mb_data = next(dataloader_iter)
+
+                self.batch_iters += 1
+                if self.total_iters > 0 and torch.distributed.get_rank() == 0:
+                    log(
+                        f"{self.batch_log_str} {self.batch_iters:8d}/{self.total_iters:8d}",
+                        rank=0,
+                    )
+
+                mb_copy = dict(mb_data)
+                batch, fwd_kwargs = self.prepare_data.sft_train_with_dynamic_cp(
+                    [mb_copy],
+                    seqlen,
+                    self.tokenizer.pad_token_id,
+                    pad_with_random_token=self.config.training.moe_pad_with_random_tokens,
+                    vocab_size=self.vocab_size,
+                    input_teacher_hidden_states=False,
+                )
+                cp_partition_mode = _cp_partition_mode_from_fwd_kwargs(fwd_kwargs)
+                self.maybe_prepare_for_router_replay(
+                    [batch],
+                    batch["tokens"].shape[-1],
+                    packed_thd=True,
+                )
+
+                assert self.training_config.use_linear_ce
+                model_output = model(**fwd_kwargs, fp32_output=False)
+                if isinstance(model_output, tuple):
+                    model_output = model_output[0]
+
+                hidden_states = None
+                if mpu.is_pipeline_last_stage():
+                    assert isinstance(model_output, dict)
+                    hidden_states = model_output["hidden_states"]
+                    output_layer = model_output["output_layer"]
+                    if getattr(output_layer, "sequence_parallel", False):
+                        hidden_states = tensor_parallel.gather_from_sequence_parallel_region(
+                            hidden_states,
+                            tensor_parallel_output_grad=False,
+                        )
+                    hidden_states = hidden_states.transpose(0, 1).contiguous()
+
+            def id_func(model_output, non_loss_data=True):
+                if hidden_states is None:
+                    return []
+                hidden = hidden_states
+                if hidden.ndim == 2:
+                    hidden = hidden.unsqueeze(0)
+                lcp = batch.get("local_cp_size")
+                lcp_val = lcp.item() if isinstance(lcp, torch.Tensor) else int(lcp)
+                total_tokens = int(batch["cu_seqlens_padded"][-1].item())
+                if lcp_val > 1 and hidden.shape[1] != total_tokens:
+                    if cp_partition_mode == "contiguous":
+                        gathered = [torch.empty_like(hidden) for _ in range(lcp_val)]
+                        torch.distributed.all_gather(
+                            gathered, hidden.contiguous(), group=batch["cp_group"]
+                        )
+                        hidden = torch.cat(gathered, dim=1)
+                    else:
+                        hidden = reconstruct_dynamic_cp_packed_tensor(
+                            hidden,
+                            batch["cu_seqlens_padded"],
+                            lcp_val,
+                            cp_partition_mode=cp_partition_mode,
+                            cp_group=batch.get("cp_group"),
+                        )
+                assert hidden.shape[0] == 1 and hidden.shape[1] == total_tokens, (
+                    f"reconstructed hidden {tuple(hidden.shape)} vs packed tokens {total_tokens}"
+                )
+                hidden_flat = hidden.squeeze(0)
+                cu_seqlens = batch["cu_seqlens"]
+                cu_seqlens_padded = batch["cu_seqlens_padded"]
+                num_samples = cu_seqlens.shape[0] - 1
+                results = []
+                for s_idx in range(num_samples):
+                    pad_start = int(cu_seqlens_padded[s_idx].item())
+                    orig_len = int(cu_seqlens[s_idx + 1].item() - cu_seqlens[s_idx].item())
+                    results.append(hidden_flat[pad_start:pad_start + orig_len].contiguous())
+                return results
+
+            return model_output, id_func
+
+        return partial(hidden_state_only_func_dynamic_cp, seqlen)
+
+    def _get_dpo_forward_seq_length(self, batches: List[Dict[str, Any]]) -> int:
+        """Return the shared padded sequence length for DPO ref and train forwards."""
+        if self.config.debug.experimental_pad_to_max_length:
+            return self.training_config.seq_length
+
+        seq_length = get_batches_max_seqlen(batches, self.training_config.pad_to_mulitiple_of)
+        # Keep reference and policy training forwards in the same DP-reduced
+        # padded shape so their deterministic padding tokens also stay aligned.
+        seq_length = get_max_seqlen_within_dp(seq_length)
+        return min(seq_length, self.training_config.seq_length)
 
     @torch.no_grad()
     def compute_logprobs(
@@ -835,19 +1649,33 @@ class ForwardStepMixin(RouterReplayMixin):
         batch_log_str: str,
         compute_topk: bool = False,
         gather_target_ids_key: str = None,
+        return_per_token_entropy: bool = False,
     ):
         """Run a forward-only pass and gather per-sample log-probs.
 
         设置 top-K 相关参数时，每个 sample 返回 dict（含 3D 字段）；否则返回 2D tensor。
         """
+        # DPO expands every preference pair to [chosen, rejected] so the
+        # reference forward matches policy training. DSv4 contiguous THD now
+        # packs and reconstructs every sample in this microbatch.
+        forward_only_mbs = (
+            self.training_config.train_mbs *
+            2 if isinstance(self.config, DpoConfig) else self.forward_only_mbs
+        )
+        assert forward_only_mbs > 0, f"{forward_only_mbs=}"
         self.batch_iters = 0
-        self.total_iters = len(batches_list) // self.forward_only_mbs
+        self.total_iters = divide(len(batches_list), forward_only_mbs)
         self.batch_log_str = batch_log_str
 
         total_samples = len(batches_list)
-        seq_length = get_batches_max_seqlen(batches_list, self.training_config.pad_to_mulitiple_of)
-        seq_length = get_max_seqlen_within_ep(seq_length)
-        num_microbatches = divide(total_samples, self.forward_only_mbs)
+        if isinstance(self.config, DpoConfig):
+            seq_length = self._get_dpo_forward_seq_length(batches_list)
+        else:
+            seq_length = get_batches_max_seqlen(
+                batches_list, self.training_config.pad_to_mulitiple_of
+            )
+            seq_length = get_max_seqlen_within_ep(seq_length)
+        num_microbatches = divide(total_samples, forward_only_mbs)
         batch_iter = get_iterator_k_split_list(batches_list, num_microbatches)
 
         fwd_bwd_function = get_forward_backward_func()
@@ -857,18 +1685,19 @@ class ForwardStepMixin(RouterReplayMixin):
                 inference_only=True,
                 compute_topk=compute_topk,
                 gather_target_ids_key=gather_target_ids_key,
+                return_per_token_entropy=return_per_token_entropy,
             ),
             data_iterator=batch_iter,
             model=model,
             num_microbatches=num_microbatches,
             forward_only=True,
             seq_length=seq_length,
-            micro_batch_size=self.forward_only_mbs,
+            micro_batch_size=forward_only_mbs,
             collect_non_loss_data=True,
             decoder_seq_length=seq_length,
         )
 
-        if not compute_topk and gather_target_ids_key is None:
+        if not compute_topk and gather_target_ids_key is None and not return_per_token_entropy:
             # Label-based logps path: tensor-cat → 2D PP broadcast → per-sample chunk.
             logprobs = torch.cat(fwd_results) if len(fwd_results) > 0 else None
 
@@ -881,24 +1710,20 @@ class ForwardStepMixin(RouterReplayMixin):
             clear_memory()
             return logprobs
 
-        # Topk path: 在 PP last stage 组装 per-sample dict，broadcast 到其他 stage。
+        # 上一个条件不通过，那么在 PP last stage 组装 per-sample dict，broadcast 到其他 stage。
         if mpu.is_pipeline_last_stage() and len(fwd_results) > 0:
-            cat_fields: Dict[str, torch.Tensor] = {}
-            for k in fwd_results[0].keys():
-                cat_fields[k] = torch.cat([d[k] for d in fwd_results], dim=0)
-            assert cat_fields["logprobs"].shape[0] == total_samples, (
-                f'{cat_fields["logprobs"].shape[0]=} {total_samples=}'
-            )
-            cat_fields["logprobs"] = cat_fields["logprobs"].float().cpu()
-            for k in list(cat_fields.keys()):
-                if k != "logprobs":
-                    cat_fields[k] = cat_fields[k].cpu()
-            per_sample_list = [
-                {
-                    k: v[i]
-                    for k, v in cat_fields.items()
-                } for i in range(total_samples)
-            ]
+            per_sample_list = []
+            for mb_dict in fwd_results:
+                n = mb_dict["logprobs"].shape[0]
+                for i in range(n):
+                    per_sample_list.append(
+                        {
+                            k: (v[i].float().cpu() if k == "logprobs" else v[i].cpu())
+                            for k, v in mb_dict.items()
+                        }
+                    )
+            assert len(per_sample_list
+                      ) == total_samples, (f'{len(per_sample_list)=} {total_samples=}')
         else:
             per_sample_list = []
 
@@ -908,7 +1733,14 @@ class ForwardStepMixin(RouterReplayMixin):
         clear_memory()
         return per_sample_list
 
-    def _smart_pad_forward_step(self, batch_iter, num_microbatches, micro_batch_size, seq_length):
+    def _smart_pad_forward_step(
+        self,
+        batch_iter,
+        num_microbatches,
+        micro_batch_size,
+        seq_length,
+        return_per_token_entropy: bool = False,
+    ):
         """Wrapped forward step for smart pad helper callback.
 
         Parameters
@@ -920,15 +1752,21 @@ class ForwardStepMixin(RouterReplayMixin):
             Forward-only mbs.
         seq_length : int
             Padded sequence length for this group.
+        return_per_token_entropy : bool
+            Return per-sample dicts so smart-pad can preserve entropy alongside logprobs.
 
         Returns
         -------
         list
-            Forward results (logprobs) per micro-batch.
+            Per-micro-batch tensors, or lists of per-sample dicts when entropy is requested.
         """
         fwd_bwd_function = get_forward_backward_func()
         output_tensor = fwd_bwd_function(
-            forward_step_func=self.get_logprob_output_only_func(seq_length, inference_only=True),
+            forward_step_func=self.get_logprob_output_only_func(
+                seq_length,
+                inference_only=True,
+                return_per_token_entropy=return_per_token_entropy,
+            ),
             data_iterator=batch_iter,
             model=self._smart_pad_current_model,
             num_microbatches=num_microbatches,
@@ -938,6 +1776,22 @@ class ForwardStepMixin(RouterReplayMixin):
             collect_non_loss_data=True,
             decoder_seq_length=seq_length,
         )
+        if return_per_token_entropy and mpu.is_pipeline_last_stage():
+            per_sample_output = []
+            for microbatch_output in output_tensor:
+                assert isinstance(microbatch_output, dict)
+                assert set(microbatch_output) == {"logprobs", "prev_per_token_entropy"}
+                batch_size = microbatch_output["logprobs"].shape[0]
+                assert all(value.shape[0] == batch_size for value in microbatch_output.values())
+                per_sample_output.append(
+                    [
+                        {
+                            key: value[sample_idx]
+                            for key, value in microbatch_output.items()
+                        } for sample_idx in range(batch_size)
+                    ]
+                )
+            output_tensor = per_sample_output
         clear_memory()
         return output_tensor
 
@@ -945,6 +1799,10 @@ class ForwardStepMixin(RouterReplayMixin):
         self, batch_iter, num_microbatches, micro_batch_size, seq_length
     ):
         """Like _smart_pad_forward_step but writes per-sample logits into logits_cpu_buffer."""
+        assert not self.training_config.return_hidden_states_for_ce, (
+            "Linear CE and compact CE are incompatible with the full-logits smart-pad path "
+            "(it exists to materialize and cache the [s, V] logits)"
+        )
         self._smart_pad_logits_microbatches = []
         seq_shard_global = self._smart_pad_logits_seq_length_shard_global
 
@@ -1013,7 +1871,11 @@ class ForwardStepMixin(RouterReplayMixin):
 
     @torch.no_grad()
     def smart_pad_compute_logprobs(
-        self, model, batches_list: List[Dict[str, Any]], batch_log_str: str
+        self,
+        model,
+        batches_list: List[Dict[str, Any]],
+        batch_log_str: str,
+        return_per_token_entropy: bool = False,
     ):
         """Compute logprobs using smart pad to group samples by seqlen.
 
@@ -1024,11 +1886,14 @@ class ForwardStepMixin(RouterReplayMixin):
             Expanded per-sample dicts.
         batch_log_str : str
             Log prefix for progress.
+        return_per_token_entropy : bool
+            Return ``logprobs`` and ``prev_per_token_entropy`` in each sample dict.
 
         Returns
         -------
-        list of Tensor
-            Per-sample logprobs tensors on CPU.
+        list
+            Per-sample CPU logprobs tensors, or per-sample dicts containing logprobs
+            and entropy.
         """
         self.batch_iters = 0
         total_samples = len(batches_list)
@@ -1054,7 +1919,10 @@ class ForwardStepMixin(RouterReplayMixin):
 
         # Pre-calculate actual total forward steps and update total_iters before forward
         smart_pad_helper.forward_per_seqlen_batches(
-            forward_step_wrapped_func=self._smart_pad_forward_step,
+            forward_step_wrapped_func=partial(
+                self._smart_pad_forward_step,
+                return_per_token_entropy=return_per_token_entropy,
+            ),
             dynamic_mbs_target_seqlen=dynamic_mbs_target_seqlen,
             dynamic_mbs_limit=dynamic_mbs_limit,
             update_total_iters_callback=lambda total_steps:
@@ -1066,8 +1934,19 @@ class ForwardStepMixin(RouterReplayMixin):
         flatten_logprobs_list = []
         if mpu.is_pipeline_last_stage():
             for per_forward_step_results in logprobs_list:
-                for logprob in per_forward_step_results:
-                    flatten_logprobs_list.append(logprob.cpu())
+                for result in per_forward_step_results:
+                    if return_per_token_entropy:
+                        assert isinstance(result, dict)
+                        assert set(result) == {"logprobs", "prev_per_token_entropy"}
+                        flatten_logprobs_list.append(
+                            {
+                                key: (value.float().cpu() if key == "logprobs" else value.cpu())
+                                for key, value in result.items()
+                            }
+                        )
+                    else:
+                        assert isinstance(result, torch.Tensor)
+                        flatten_logprobs_list.append(result.cpu())
 
         # Broadcast it from last PP stage to everything else.
         flatten_logprobs_list = BroadcastUtils.broadcast_object_within_pp(flatten_logprobs_list)
@@ -1192,19 +2071,420 @@ class ForwardStepMixin(RouterReplayMixin):
 
         return None, logits_output
 
+    def _rl_local_response_token_count(
+        self,
+        batch: Dict[str, Any],
+        mask: torch.Tensor,
+        *,
+        response_padded_dyn_cp: bool,
+        cp_partition_mode: str = "zigzag",
+    ) -> torch.Tensor:
+        """Token count for Megatron per-token grad scale on this rank."""
+        if not response_padded_dyn_cp:
+            return mask.sum()
+        # Rollout mask is replicated packed; only this rank's THD shard has grads.
+        return dynamic_cp_local_packed_token_count(
+            mask,
+            batch["cu_seqlens_padded"],
+            batch["local_cp_size"],
+            cp_partition_mode=cp_partition_mode,
+        )
+
+    def _rl_megatron_per_rank_tokens(
+        self,
+        token_count: torch.Tensor,
+        *,
+        dyn_cp: bool,
+        cp_mask_is_sharded: bool = False,
+    ) -> torch.Tensor:
+        """Adjust token count before DP×CP all-reduce in finalize_model_grads.
+
+        When ``cp_size > 1`` and not dyn-CP:
+        - mcore-THD (``cp_mask_is_sharded``): mask is already local → as-is.
+        - HpModule ppo_pack_seq: full mask is replicated on every CP rank →
+          divide by ``cp_size`` (only local shard keeps autograd after gather).
+        """
+        cp_size = mpu.get_context_parallel_world_size()
+        if cp_size > 1 and not dyn_cp and not cp_mask_is_sharded:
+            return token_count / cp_size
+        return token_count
+
+    def _rl_return_sum_loss_for_megatron(
+        self,
+        bwd_loss: torch.Tensor,
+        metrics_dict: Dict[str, Any],
+        *,
+        mask: torch.Tensor,
+        local_response_token_count: torch.Tensor,
+        response_padded_dyn_cp: bool,
+        dyn_cp: bool,
+        cp_mask_is_sharded: bool,
+    ):
+        """Package sum-style ``bwd_loss`` for Megatron (new loss / GRPO seq-mean)."""
+        if self.calc_per_token_loss:
+            total_tokens = (local_response_token_count if response_padded_dyn_cp else mask.sum())
+            per_rank_tokens = self._rl_megatron_per_rank_tokens(
+                total_tokens,
+                dyn_cp=dyn_cp,
+                cp_mask_is_sharded=cp_mask_is_sharded,
+            )
+            return (
+                bwd_loss,
+                per_rank_tokens.clamp(min=1).to(torch.int),
+                metrics_dict,
+            )
+        # Megatron divides by num_mbs; scale so effective loss is
+        # bwd_loss / n_alive_global after DP×CP grad AVG.
+        num_mbs = self._step_num_microbatches
+        n_alive_global = max(self._step_effective_global_batch_size, 1)
+        dp_cp_size = mpu.get_data_parallel_world_size(with_context_parallel=True)
+        scaled_loss = bwd_loss * num_mbs / n_alive_global * dp_cp_size
+        return (
+            scaled_loss,
+            torch.tensor(1, dtype=torch.int, device=mask.device),
+            metrics_dict,
+        )
+
+    def _rl_return_mean_loss_for_megatron(
+        self,
+        bwd_loss: torch.Tensor,
+        metrics_dict: Dict[str, Any],
+        *,
+        mask: torch.Tensor,
+        local_response_token_count: torch.Tensor,
+        reconstructed_response_token_count: torch.Tensor,
+        response_padded_dyn_cp: bool,
+        dyn_cp: bool,
+        cp_mask_is_sharded: bool,
+    ):
+        """Legacy micro-batch-mean losses: convert mean → sum for per-token path."""
+        if not self.calc_per_token_loss:
+            return (bwd_loss, metrics_dict)
+        total_tokens = (local_response_token_count if response_padded_dyn_cp else mask.sum())
+        loss_sum = bwd_loss * reconstructed_response_token_count
+        per_rank_tokens = self._rl_megatron_per_rank_tokens(
+            total_tokens,
+            dyn_cp=dyn_cp,
+            cp_mask_is_sharded=cp_mask_is_sharded,
+        )
+        return (loss_sum, per_rank_tokens.to(torch.int), metrics_dict)
+
+    def _rl_compute_curr_policy_outputs(
+        self,
+        *,
+        model_output: torch.Tensor,
+        linear_ce_output: Optional[Dict[str, Any]],
+        use_linear_ce: bool,
+        target: torch.Tensor,
+        mask: torch.Tensor,
+        local_output_mask: Optional[torch.Tensor],
+        ignore_cp: bool,
+        pre_shifted: bool,
+        response_padded_dyn_cp: bool,
+        prev_topk_logprobs: Optional[torch.Tensor],
+        opd_topk_ids: Optional[torch.Tensor],
+    ) -> Dict[str, Any]:
+        """Curr logprobs / entropy / optional top-k from logits, Linear CE, or compact CE."""
+        curr_topk_logprobs = None
+        dumped_topk_logprobs = None
+        dumped_topk_token_ids = None
+        logprob_temperature = self.get_logprob_temperature()
+
+        if use_linear_ce:
+            curr_log_probs, scaled_entropy, per_token_entropy = logprobs_from_linear_ce(
+                linear_ce_backend=self.training_config.linear_ce_backend,
+                linear_ce_output=linear_ce_output,
+                target=target,
+                mask=local_output_mask,
+                pre_shifted=pre_shifted,
+                ignore_cp=ignore_cp,
+                return_entropy=True,
+                temperature=logprob_temperature,
+                token_compaction=self.training_config.ce_compaction,
+            )
+            im_end_metrics = {}
+            if prev_topk_logprobs is not None and opd_topk_ids is not None:
+                prev_topk_logprobs = prev_topk_logprobs.float()
+                target_topk_ids = torch.nn.functional.pad(
+                    opd_topk_ids.long(), (0, 0, 0, 1), value=0
+                )
+                curr_topk_logprobs = opd_topk_logprobs_from_linear_ce(
+                    linear_ce_backend=self.training_config.linear_ce_backend,
+                    linear_ce_output=linear_ce_output,
+                    target_ids=target_topk_ids,
+                    ignore_cp=ignore_cp,
+                    temperature=logprob_temperature,
+                )[:, :-1].contiguous()
+        elif self.training_config.ce_compaction:
+            curr_log_probs, scaled_entropy, per_token_entropy = logprobs_from_compact_ce(
+                linear_ce_output=linear_ce_output,
+                target=target,
+                mask=local_output_mask,
+                pre_shifted=pre_shifted,
+                ignore_cp=ignore_cp,
+                return_entropy=True,
+                temperature=logprob_temperature,
+            )
+            im_end_metrics = {}
+        else:
+            parallel_logits = model_output.float()
+            parallel_logits_clone = parallel_logits.clone()
+            curr_log_probs = from_parallel_logits_to_logprobs(
+                vocab_parallel_logits=parallel_logits,
+                target=target,
+                ignore_cp=ignore_cp,
+                pre_shifted=pre_shifted,
+                temperature=logprob_temperature,
+            )
+            if prev_topk_logprobs is not None and opd_topk_ids is not None:
+                prev_topk_logprobs = prev_topk_logprobs.float()
+                target_topk_ids = torch.nn.functional.pad(
+                    opd_topk_ids.long(), (0, 0, 0, 1), value=0
+                )
+                curr_topk_logprobs = from_parallel_logits_to_opd_topk_logprobs(
+                    vocab_parallel_logits=parallel_logits_clone,
+                    target_ids=target_topk_ids,
+                    ignore_cp=ignore_cp,
+                    temperature=logprob_temperature,
+                )[:, :-1].contiguous()
+
+            im_end_metrics = (
+                {} if response_padded_dyn_cp else self.get_im_end_metrics(
+                    parallel_logits=parallel_logits_clone,
+                    target=target,
+                    response_mask=mask,
+                    ignore_cp=ignore_cp,
+                )
+            )
+            scaled_entropy, per_token_entropy = vocab_parallel_entropy(
+                parallel_logits_clone,
+                local_output_mask,
+                ignore_cp=ignore_cp,
+                pre_shifted=pre_shifted,
+            )
+            if (self.should_dump_metrics and self.config.training.dump_metrics_logprobs_topk > 0):
+                dumped_topk_logprobs, dumped_topk_token_ids = (
+                    from_parallel_logits_to_topk_logprobs(
+                        vocab_parallel_logits=parallel_logits_clone,
+                        topk=self.config.training.dump_metrics_logprobs_topk,
+                        ignore_cp=response_padded_dyn_cp,
+                        temperature=logprob_temperature,
+                    )
+                )
+                if response_padded_dyn_cp:
+                    dumped_topk_logprobs = dumped_topk_logprobs.to(dtype=torch.bfloat16)
+                    dumped_topk_token_ids = dumped_topk_token_ids.to(dtype=torch.int32)
+                else:
+                    dumped_topk_logprobs = dumped_topk_logprobs.to(
+                        dtype=torch.bfloat16, device="cpu"
+                    )
+                    dumped_topk_token_ids = dumped_topk_token_ids.to(
+                        dtype=torch.int32, device="cpu"
+                    )
+
+        return {
+            "curr_log_probs": curr_log_probs,
+            "scaled_entropy": scaled_entropy,
+            "per_token_entropy": per_token_entropy,
+            "prev_topk_logprobs": prev_topk_logprobs,
+            "curr_topk_logprobs": curr_topk_logprobs,
+            "im_end_metrics": im_end_metrics,
+            "dumped_topk_logprobs": dumped_topk_logprobs,
+            "dumped_topk_token_ids": dumped_topk_token_ids,
+        }
+
+    def _rl_response_pad_dyn_cp_tensors(
+        self,
+        batch: Dict[str, Any],
+        *,
+        curr_log_probs: torch.Tensor,
+        per_token_entropy: Optional[torch.Tensor],
+        curr_topk_logprobs: Optional[torch.Tensor],
+        dumped_topk_logprobs: Optional[torch.Tensor],
+        dumped_topk_token_ids: Optional[torch.Tensor],
+        mask: torch.Tensor,
+        advantages: torch.Tensor,
+        prev_log_probs: torch.Tensor,
+        ref_log_probs: Optional[torch.Tensor],
+        rollout_log_probs: Optional[torch.Tensor],
+        teacher_log_probs: Optional[torch.Tensor],
+        prev_per_token_entropy: Optional[torch.Tensor],
+        prev_topk_logprobs: Optional[torch.Tensor],
+        scaled_entropy: torch.Tensor,
+        cp_partition_mode: str = "zigzag",
+    ) -> Dict[str, Any]:
+        """Gather CP-sharded model outs and response-pad to ``[B, max_resp]``."""
+        local_cp_size = batch["local_cp_size"]
+        cu_seqlens_padded = batch["cu_seqlens_padded"]
+        resp_start = batch["dyn_cp_response_start"]
+        resp_length = batch["dyn_cp_response_length"]
+
+        # Rollout tensors stay replicated in the DCP group; only model outputs
+        # were THD-sharded and need a gradient-preserving CP gather.
+        packed_model = {
+            "curr_log_probs": curr_log_probs,
+            "per_token_entropy": per_token_entropy,
+            "curr_topk_logprobs": curr_topk_logprobs,
+            "dumped_topk_logprobs": dumped_topk_logprobs,
+            "dumped_topk_token_ids": dumped_topk_token_ids,
+        }
+        reconstructed = {
+            key:
+                (
+                    reconstruct_dynamic_cp_packed_tensor(
+                        value,
+                        cu_seqlens_padded,
+                        local_cp_size,
+                        cp_partition_mode=cp_partition_mode,
+                    ) if value is not None else None
+                )
+            for key, value in packed_model.items()
+        }
+        jagged = {
+            key:
+                (
+                    packed_to_jagged(value, cu_seqlens_padded, batch["cu_seqlens"])
+                    if value is not None else None
+                )
+            for key, value in reconstructed.items()
+            if key in ("curr_log_probs", "per_token_entropy", "curr_topk_logprobs")
+        }
+        model_resp = jagged_to_response_padded(jagged, resp_start, resp_length)
+        dump_resp = packed_to_response_padded(
+            {
+                "dumped_topk_logprobs": reconstructed["dumped_topk_logprobs"],
+                "dumped_topk_token_ids": reconstructed["dumped_topk_token_ids"],
+            },
+            cu_seqlens_padded,
+            resp_start,
+            resp_length,
+        )
+        rollout_resp = packed_to_response_padded(
+            {
+                "mask": mask,
+                "advantages": advantages,
+                "prev_log_probs": prev_log_probs,
+                "ref_log_probs": ref_log_probs,
+                "rollout_log_probs": rollout_log_probs,
+                "teacher_log_probs": teacher_log_probs,
+                "prev_per_token_entropy": prev_per_token_entropy,
+                "prev_topk_logprobs": prev_topk_logprobs,
+                "sample_mask": batch.get("sample_mask", None),
+                "token_weights": batch.get("token_weights", None),
+            },
+            cu_seqlens_padded,
+            resp_start,
+            resp_length,
+        )
+        mask = rollout_resp["mask"]
+        per_token_entropy = model_resp["per_token_entropy"]
+        dumped_topk_logprobs = dump_resp["dumped_topk_logprobs"]
+        dumped_topk_token_ids = dump_resp["dumped_topk_token_ids"]
+        if dumped_topk_logprobs is not None:
+            assert dumped_topk_token_ids is not None
+            topk_mask = mask.bool().unsqueeze(-1)
+            dumped_topk_logprobs = dumped_topk_logprobs.masked_fill(~topk_mask, -torch.inf).to(
+                dtype=torch.bfloat16, device="cpu"
+            )
+            dumped_topk_token_ids = dumped_topk_token_ids.masked_fill(~topk_mask, -1).to(
+                dtype=torch.int32, device="cpu"
+            )
+        scaled_entropy = (
+            (per_token_entropy * mask).sum() /
+            mask.sum().clamp(min=1) if per_token_entropy is not None else scaled_entropy
+        )
+        return {
+            "mask": mask,
+            "advantages": rollout_resp["advantages"],
+            "prev_log_probs": rollout_resp["prev_log_probs"],
+            "ref_log_probs": rollout_resp["ref_log_probs"],
+            "rollout_log_probs": rollout_resp["rollout_log_probs"],
+            "teacher_log_probs": rollout_resp["teacher_log_probs"],
+            "curr_log_probs": model_resp["curr_log_probs"],
+            "per_token_entropy": per_token_entropy,
+            "prev_per_token_entropy": rollout_resp["prev_per_token_entropy"],
+            "prev_topk_logprobs": rollout_resp["prev_topk_logprobs"],
+            "curr_topk_logprobs": model_resp["curr_topk_logprobs"],
+            "dumped_topk_logprobs": dumped_topk_logprobs,
+            "dumped_topk_token_ids": dumped_topk_token_ids,
+            "sample_mask": as_sequence_sample_mask(rollout_resp["sample_mask"]),
+            "token_weights": rollout_resp["token_weights"],
+            "reconstructed_response_token_count": mask.sum(),
+            "scaled_entropy": scaled_entropy,
+        }
+
+    def _rl_policy_loss_common_kwargs(
+        self,
+        *,
+        advantages: torch.Tensor,
+        prev_log_probs: torch.Tensor,
+        ref_log_probs: Optional[torch.Tensor],
+        curr_log_probs: torch.Tensor,
+        mask: torch.Tensor,
+        scaled_entropy: torch.Tensor,
+        rollout_log_probs: Optional[torch.Tensor],
+        per_token_entropy: Optional[torch.Tensor],
+        prev_per_token_entropy: Optional[torch.Tensor],
+        model_output: torch.Tensor,
+        response_padded_dyn_cp: bool,
+        return_hidden_states_for_ce: bool,
+        sample_mask: Optional[torch.Tensor],
+        batch: Dict[str, Any],
+        teacher_log_probs: Optional[torch.Tensor],
+        dumped_topk_logprobs: Optional[torch.Tensor],
+        dumped_topk_token_ids: Optional[torch.Tensor],
+        prev_topk_logprobs: Optional[torch.Tensor],
+        curr_topk_logprobs: Optional[torch.Tensor],
+    ) -> Dict[str, Any]:
+        return {
+            "advantages": advantages,
+            "prev_log_probs": prev_log_probs,
+            "ref_log_probs": ref_log_probs,
+            "curr_log_probs": curr_log_probs,
+            "response_mask": mask,
+            "scaled_entropy": scaled_entropy,
+            "rollout_log_probs": rollout_log_probs,
+            "per_token_entropy": per_token_entropy,
+            "prev_per_token_entropy": prev_per_token_entropy,
+            "parallel_logits":
+                (None if response_padded_dyn_cp or return_hidden_states_for_ce else model_output),
+            "sample_mask": sample_mask,
+            "global_retention_ratio": batch.get("global_retention_ratio", None),
+            "entropy_aux_figures": batch.get("entropy_aux_figures", None),
+            "teacher_log_probs": teacher_log_probs,
+            "dumped_topk_logprobs": dumped_topk_logprobs,
+            "dumped_topk_token_ids": dumped_topk_token_ids,
+            # 1D dump (logprobs/entropy/mask) does not need logits; vocab top-k stays None under Linear/compact CE.
+            "should_dump_metrics": self.should_dump_metrics,
+            "prev_topk_logprobs": prev_topk_logprobs,
+            "curr_topk_logprobs": curr_topk_logprobs,
+            "calculate_per_token_loss": self.calc_per_token_loss,
+        }
+
     def rl_forward_step(self, seq_length: int):
         def fwd_output_and_loss_func(seq_length, data_iterator, model):
+            dyn_cp = self.dist_config.dynamic_context_parallel
             if isinstance(self.config, OnPolicyDistillConfig):
-                prepare_data_func = self.prepare_data.opd_train
+                if dyn_cp:
+                    prepare_data_func = self.prepare_data.opd_train_with_dynamic_cp
+                else:
+                    prepare_data_func = self.prepare_data.opd_train
+            elif dyn_cp:
+                prepare_data_func = self.prepare_data.grpo_train_with_dynamic_cp
             else:
                 prepare_data_func = self.prepare_data.grpo_train
 
             # for r3
             with self.router_replay_step_ctx():
                 batches: List[Dict[str, Any]] = next(data_iterator)
+                # log for rl_train microbatch progress
+                self.batch_iters += 1
+                if self.total_iters > 0 and torch.distributed.get_rank() == 0:
+                    log(f"{self.batch_log_str} {self.batch_iters:8d}/{self.total_iters:8d}", rank=0)
                 unwrapped_model = unwrap_model(model)
                 # for r3
-                self.maybe_prepare_for_router_replay(batches, seq_length)
+                if not dyn_cp:
+                    self.maybe_prepare_for_router_replay(batches, seq_length)
 
                 batch, fwd_kwargs = prepare_data_func(
                     batches,
@@ -1214,417 +2494,558 @@ class ForwardStepMixin(RouterReplayMixin):
                     pad_with_random_token=self.config.training.moe_pad_with_random_tokens,
                     vocab_size=self.vocab_size,
                 )
+                if dyn_cp:
+                    self.maybe_prepare_for_router_replay(
+                        [batch],
+                        batch["tokens"].shape[-1],
+                        packed_thd=True,
+                    )
 
                 for key in ["mask", "advantages", "prev_log_probs", "target"]:
                     assert key in batch
 
-                if not self.policy_config.ppo_pack_seq:
-                    parallel_logits = model(**fwd_kwargs)
+                # Linear CE and compact CE both make the model return hidden+weight (return_hidden_states_for_ce).
+                # use_linear_ce only picks fused vs ordinary CE.
+                use_linear_ce = self.training_config.use_linear_ce
+                return_hidden_states_for_ce = self.training_config.return_hidden_states_for_ce
+                fp32_output = not return_hidden_states_for_ce
+                linear_ce_output = None
+                if self.policy_config.ppo_pack_seq and not dyn_cp:
+                    assert not return_hidden_states_for_ce, "暂不支持"
+                    model_output = gptmodel_pack_foward(
+                        unwrapped_model, batch, fwd_kwargs, self.config
+                    )
                 else:
-                    parallel_logits = gptmodel_pack_foward(unwrapped_model, batch, fwd_kwargs)
+                    model_output = model(**fwd_kwargs, fp32_output=fp32_output)
 
-                if isinstance(parallel_logits, tuple):
-                    parallel_logits = parallel_logits[0]
-                assert isinstance(parallel_logits, torch.Tensor)
+                if isinstance(model_output, tuple):
+                    model_output = model_output[0]
+                if return_hidden_states_for_ce and mpu.is_pipeline_last_stage():
+                    assert isinstance(model_output, dict)
+                    assert model_output["hidden_states"].dtype == torch.bfloat16
+                    linear_ce_output = model_output
+                    model_output = model_output["hidden_states"]
+                else:
+                    assert isinstance(model_output, torch.Tensor)
 
-                def loss_func(parallel_logits):
-                    parallel_logits = parallel_logits.float()
+                def loss_func(model_output):
                     mask = batch["mask"]
-                    advantages = batch["advantages"]
+                    # Response-pad when prepare attached ``dyn_cp_response_*``.
+                    response_padded_dyn_cp = dyn_cp and "dyn_cp_response_start" in batch
+                    local_output_mask = None if response_padded_dyn_cp else mask
+                    cp_partition_mode = _cp_partition_mode_from_fwd_kwargs(fwd_kwargs)
+                    local_response_token_count = self._rl_local_response_token_count(
+                        batch,
+                        mask,
+                        response_padded_dyn_cp=response_padded_dyn_cp,
+                        cp_partition_mode=cp_partition_mode,
+                    )
+
+                    advantages = batch["advantages"].float()
                     prev_log_probs = batch["prev_log_probs"]
+                    assert prev_log_probs.dtype == torch.float32
+                    prev_per_token_entropy = batch.get("prev_per_token_entropy", None)
                     ref_log_probs = batch.get("ref_log_probs", None)
                     teacher_log_probs = batch.get("teacher_log_probs", None)
                     rollout_log_probs = batch.get("rollout_log_probs", None)
                     prev_topk_logprobs = batch.get("prev_topk_logprobs", None)
-                    stu_topk_ids = batch.get("stu_topk_ids", None)
-                    assert prev_log_probs.dtype == torch.float32
+                    opd_topk_ids = batch.get("opd_topk_ids", None)
                     target = batch["target"]
+                    if (response_padded_dyn_cp and self.training_config.ce_compaction):
+                        # batch["mask"] is packed; slice it the same way as local target.
+                        local_output_mask = build_grpo_compact_ce_mask_dyn_cp(
+                            batch,
+                            target,
+                            cp_partition_mode=cp_partition_mode,
+                        )
 
-                    parallel_logits_clone = parallel_logits.clone()
-                    advantages = advantages.float()
+                    # TODO: merge ppo_pack_seq into dyn_cp when practical
+                    ignore_cp = self.policy_config.ppo_pack_seq or dyn_cp
+                    # ``full_packed_seq_params`` → mcore THD: mask/target already
+                    # CP-sharded + next-token shifted (like dyn_cp).
+                    cp_mask_is_sharded = batch.get("full_packed_seq_params") is not None
+                    pre_shifted = dyn_cp or cp_mask_is_sharded
 
-                    curr_log_probs = from_parallel_logits_to_logprobs(
-                        vocab_parallel_logits=parallel_logits,
+                    curr = self._rl_compute_curr_policy_outputs(
+                        model_output=model_output,
+                        linear_ce_output=linear_ce_output,
+                        use_linear_ce=use_linear_ce,
                         target=target,
-                        ignore_cp=self.policy_config.ppo_pack_seq,
+                        mask=mask,
+                        local_output_mask=local_output_mask,
+                        ignore_cp=ignore_cp,
+                        pre_shifted=pre_shifted,
+                        response_padded_dyn_cp=response_padded_dyn_cp,
+                        prev_topk_logprobs=prev_topk_logprobs,
+                        opd_topk_ids=opd_topk_ids,
                     )
+                    curr_log_probs = curr["curr_log_probs"]
+                    scaled_entropy = curr["scaled_entropy"]
+                    per_token_entropy = curr["per_token_entropy"]
+                    prev_topk_logprobs = curr["prev_topk_logprobs"]
+                    curr_topk_logprobs = curr["curr_topk_logprobs"]
+                    im_end_metrics = curr["im_end_metrics"]
+                    dumped_topk_logprobs = curr["dumped_topk_logprobs"]
+                    dumped_topk_token_ids = curr["dumped_topk_token_ids"]
 
-                    # Top-K path: gather current model's log-probs at the
-                    # rollout-time student top-K ids (with gradient).
-                    curr_topk_logprobs = None
-                    if prev_topk_logprobs is not None and stu_topk_ids is not None:
-                        prev_topk_logprobs = prev_topk_logprobs.float()
-                        target_topk_ids = torch.nn.functional.pad(
-                            stu_topk_ids.long(), (0, 0, 0, 1), value=0
+                    if response_padded_dyn_cp:
+                        padded = self._rl_response_pad_dyn_cp_tensors(
+                            batch,
+                            curr_log_probs=curr_log_probs,
+                            per_token_entropy=per_token_entropy,
+                            curr_topk_logprobs=curr_topk_logprobs,
+                            dumped_topk_logprobs=dumped_topk_logprobs,
+                            dumped_topk_token_ids=dumped_topk_token_ids,
+                            mask=mask,
+                            advantages=advantages,
+                            prev_log_probs=prev_log_probs,
+                            ref_log_probs=ref_log_probs,
+                            rollout_log_probs=rollout_log_probs,
+                            teacher_log_probs=teacher_log_probs,
+                            prev_per_token_entropy=prev_per_token_entropy,
+                            prev_topk_logprobs=prev_topk_logprobs,
+                            scaled_entropy=scaled_entropy,
+                            cp_partition_mode=cp_partition_mode,
                         )
-                        curr_topk_logprobs = from_parallel_logits_to_opd_topk_logprobs(
-                            vocab_parallel_logits=parallel_logits_clone,
-                            target_ids=target_topk_ids,
-                            ignore_cp=self.policy_config.ppo_pack_seq,
-                        )[:, :-1].contiguous()
+                        mask = padded["mask"]
+                        advantages = padded["advantages"]
+                        prev_log_probs = padded["prev_log_probs"]
+                        ref_log_probs = padded["ref_log_probs"]
+                        rollout_log_probs = padded["rollout_log_probs"]
+                        teacher_log_probs = padded["teacher_log_probs"]
+                        curr_log_probs = padded["curr_log_probs"]
+                        per_token_entropy = padded["per_token_entropy"]
+                        prev_per_token_entropy = padded["prev_per_token_entropy"]
+                        prev_topk_logprobs = padded["prev_topk_logprobs"]
+                        curr_topk_logprobs = padded["curr_topk_logprobs"]
+                        dumped_topk_logprobs = padded["dumped_topk_logprobs"]
+                        dumped_topk_token_ids = padded["dumped_topk_token_ids"]
+                        response_sample_mask = padded["sample_mask"]
+                        response_token_weights = padded["token_weights"]
+                        reconstructed_response_token_count = padded[
+                            "reconstructed_response_token_count"]
+                        scaled_entropy = padded["scaled_entropy"]
+                    else:
+                        response_sample_mask = batch.get("sample_mask", None)
+                        response_token_weights = batch.get("token_weights", None)
+                        reconstructed_response_token_count = local_response_token_count
 
-                    scaled_entropy, per_token_entropy = vocab_parallel_entropy(
-                        parallel_logits_clone, mask, ignore_cp=self.policy_config.ppo_pack_seq
-                    )
-
-                    dumped_topk_logprobs = None
-                    dumped_topk_token_ids = None
-                    if self.should_dump_metrics and self.config.training.dump_metrics_logprobs_topk > 0:
-                        dumped_topk_logprobs, dumped_topk_token_ids = from_parallel_logits_to_topk_logprobs(
-                            vocab_parallel_logits=parallel_logits_clone,
-                            topk=self.config.training.dump_metrics_logprobs_topk,
-                        )
-                        dumped_topk_logprobs = dumped_topk_logprobs.to(
-                            dtype=torch.bfloat16, device="cpu"
-                        )
-                        dumped_topk_token_ids = dumped_topk_token_ids.to(
-                            dtype=torch.int32, device="cpu"
-                        )
-
-                    loss_input = PolicyLossInput(
+                    common_kwargs = self._rl_policy_loss_common_kwargs(
                         advantages=advantages,
                         prev_log_probs=prev_log_probs,
                         ref_log_probs=ref_log_probs,
                         curr_log_probs=curr_log_probs,
-                        response_mask=mask,
+                        mask=mask,
                         scaled_entropy=scaled_entropy,
                         rollout_log_probs=rollout_log_probs,
                         per_token_entropy=per_token_entropy,
-                        parallel_logits=parallel_logits,
-                        sample_mask=batch.get("sample_mask", None),
-                        global_retention_ratio=batch.get("global_retention_ratio", None),
+                        prev_per_token_entropy=prev_per_token_entropy,
+                        model_output=model_output,
+                        response_padded_dyn_cp=response_padded_dyn_cp,
+                        return_hidden_states_for_ce=return_hidden_states_for_ce,
+                        sample_mask=response_sample_mask,
+                        batch=batch,
                         teacher_log_probs=teacher_log_probs,
                         dumped_topk_logprobs=dumped_topk_logprobs,
                         dumped_topk_token_ids=dumped_topk_token_ids,
-                        should_dump_metrics=self.should_dump_metrics,
                         prev_topk_logprobs=prev_topk_logprobs,
                         curr_topk_logprobs=curr_topk_logprobs,
                     )
+                    return_kw = dict(
+                        mask=mask,
+                        local_response_token_count=local_response_token_count,
+                        response_padded_dyn_cp=response_padded_dyn_cp,
+                        dyn_cp=dyn_cp,
+                        cp_mask_is_sharded=cp_mask_is_sharded,
+                    )
 
+                    if not self.training_config.use_legacy_loss:
+                        if dyn_cp:
+                            assert response_padded_dyn_cp, (
+                                "new loss + dyn-CP requires response-padded [B, S] "
+                                "tensors before loss (missing dyn_cp_response_start)"
+                            )
+                        loss_input = PolicyLossInputV2(
+                            **common_kwargs,
+                            token_weights=response_token_weights,
+                        )
+                        policy_loss_fn = get_loss_fn("mcore", self.ppo_config.loss_func)
+                        bwd_loss, _bwd_count, metrics_dict = policy_loss_fn(self.config, loss_input)
+                        metrics_dict.update(im_end_metrics)
+                        return self._rl_return_sum_loss_for_megatron(
+                            bwd_loss, metrics_dict, **return_kw
+                        )
+
+                    loss_input = PolicyLossInput(
+                        **common_kwargs,
+                        cu_seqlens_padded=(
+                            None
+                            if response_padded_dyn_cp else batch.get("cu_seqlens_padded", None)
+                        ),
+                        local_cp_size=(
+                            1 if response_padded_dyn_cp else batch.get("local_cp_size", 1)
+                        ),
+                    )
                     policy_loss_fn = get_policy_loss_fn(self.ppo_config.loss_func)
                     bwd_loss, metrics_dict = policy_loss_fn(self.config, loss_input)
+                    metrics_dict.update(im_end_metrics)
 
-                    if self.calc_per_token_loss:
-                        total_tokens = mask.sum()
-                        loss_sum = bwd_loss * total_tokens
+                    if not is_seq_mean_rl_loss_fn(policy_loss_fn):
+                        # Legacy micro-batch-mean: bwd_loss is already a mean.
+                        return self._rl_return_mean_loss_for_megatron(
+                            bwd_loss,
+                            metrics_dict,
+                            reconstructed_response_token_count=(reconstructed_response_token_count),
+                            **return_kw,
+                        )
+                    # Seq-mean RL (e.g. GRPO): bwd_loss is already the GBS numerator.
+                    return self._rl_return_sum_loss_for_megatron(
+                        bwd_loss, metrics_dict, **return_kw
+                    )
 
-                        cp_size = mpu.get_context_parallel_world_size()
-                        if cp_size > 1 and not self.policy_config.ppo_pack_seq:
-                            per_rank_tokens = total_tokens / cp_size
-                        else:
-                            per_rank_tokens = total_tokens
-
-                        return (loss_sum, per_rank_tokens.to(torch.int), metrics_dict)
-
-                    return (bwd_loss, metrics_dict)
-
-                return parallel_logits, loss_func
+                return model_output, loss_func
 
         return partial(fwd_output_and_loss_func, seq_length)
 
-    def rl_forward_step_dyn_cp(self):
-        """Forward step for Dynamic-CP packed RL training (THD format).
+    def _extract_dump_metrics_micro_batch(self, metrics_micro_batch):
+        """Collect ``dump/*`` fields from each micro-batch metrics dict."""
+        if not self.should_dump_metrics or not metrics_micro_batch:
+            return []
+        return [
+            {
+                k: v
+                for k, v in sample.items() if k.startswith("dump/")
+            } for sample in metrics_micro_batch
+        ]
 
-        Inputs are pre-shifted in the converter (input = tokens[:-1],
-        target = tokens[1:]), so log-probs are computed via direct
-        cross-entropy rather than the roll-based ``from_parallel_logits_to_logprobs``.
-        """
-        assert False, "Dynamic CP RL is not supported"
-        assert self.calc_per_token_loss, ("Dynamic CP RL requires calculate_per_token_loss=True; ")
-
-        def fwd_output_and_loss_func(data_iterator, model):
-            batch, packed_seq_params = get_batch_for_dyn_cp(
-                data_iterator,
-                dynamic_cp=True,
-                extra_token_keys=RL_TOKEN_KEYS,
-            )
-
-            tokens = batch.get("tokens")
-            position_ids = batch.get("position_ids")
-            labels_for_target = batch.get("labels")
-
-            unwrapped_model = unwrap_model(model)
-            parallel_logits = unwrapped_model(
-                input_ids=tokens,
-                position_ids=position_ids,
-                attention_mask=None,
-                labels=None,
-                packed_seq_params=packed_seq_params,
-            )
-            if isinstance(parallel_logits, tuple):
-                parallel_logits = parallel_logits[0]
-
-            def loss_func(parallel_logits):
-                parallel_logits = parallel_logits.float()
-
-                target = labels_for_target
-                mask = batch.get("loss_mask")
-                advantages = batch.get("advantages")
-                prev_log_probs = batch.get("prev_log_probs")
-                ref_log_probs = batch.get("ref_log_probs")
-                rollout_log_probs = batch.get("rollout_log_probs")
-
-                target_t = target.transpose(0, 1).contiguous()
-                logits_t = parallel_logits.transpose(0, 1).clone(
-                    memory_format=torch.contiguous_format
-                )
-                curr_log_probs = -1 * tensor_parallel.vocab_parallel_cross_entropy(
-                    logits_t, target_t
-                )
-                curr_log_probs = curr_log_probs.transpose(0, 1).contiguous()
-
-                parallel_logits_clone = parallel_logits.clone()
-                scaled_entropy, per_token_entropy = vocab_parallel_entropy(
-                    parallel_logits_clone,
-                    mask,
-                    ignore_cp=True,
-                    pre_shifted=True,
-                )
-
-                sample_mask_tensor = batch.get("sample_mask")
-                global_retention_ratio_tensor = batch.get("global_retention_ratio")
-
-                loss_input = PolicyLossInput(
-                    advantages=advantages,
-                    prev_log_probs=prev_log_probs,
-                    ref_log_probs=ref_log_probs,
-                    curr_log_probs=curr_log_probs,
-                    response_mask=mask,
-                    scaled_entropy=scaled_entropy,
-                    rollout_log_probs=rollout_log_probs,
-                    per_token_entropy=per_token_entropy,
-                    parallel_logits=parallel_logits,
-                    sample_mask=sample_mask_tensor,
-                    global_retention_ratio=global_retention_ratio_tensor,
-                    teacher_log_probs=None,
-                    dumped_topk_logprobs=None,
-                    dumped_topk_token_ids=None,
-                    should_dump_metrics=False,
-                )
-
-                policy_loss_fn = get_policy_loss_fn(self.ppo_config.loss_func)
-                bwd_loss, metrics_dict = policy_loss_fn(self.config, loss_input)
-
-                # Scalar metric averaging across local CP group.
-                # finalize_model_grads handles gradient aggregation;
-                # here we only average the reporting metrics.
-                lcp = batch.get("local_cp_size")
-                if lcp is not None:
-                    lcp_val = lcp.item() if isinstance(lcp, torch.Tensor) else int(lcp)
-                    if lcp_val > 1:
-                        dyn_cp_group = mpu.get_dynamic_data_context_parallel_groups(
-                            group_size=lcp_val
-                        )
-                        for _k, _v in metrics_dict.items():
-                            if isinstance(_v, torch.Tensor) and _v.dim() == 0:
-                                torch.distributed.all_reduce(
-                                    _v,
-                                    group=dyn_cp_group,
-                                    op=torch.distributed.ReduceOp.AVG,
-                                )
-
-                local_tokens = mask.sum()
-                loss_sum = bwd_loss * local_tokens
-                metrics_dict["loss"] = torch.cat(
-                    [
-                        loss_sum.clone().detach().view(1),
-                        local_tokens.clone().detach().view(1),
-                    ]
-                )
-                return (loss_sum, local_tokens.to(torch.int), metrics_dict)
-
-            return parallel_logits, loss_func
-
-        return fwd_output_and_loss_func
-
-    def _broadcast_dumped_metrics(self, metrics, metrics_micro_batch, dump_metrics_keys):
-        """Broadcast per-sample dump metrics from the last pipeline stage to all PP ranks."""
+    def _broadcast_dumped_metrics(
+        self,
+        metrics,
+        dump_metrics_micro_batch,
+        packed_batches=None,
+        routing_info=None,
+    ):
+        """Broadcast per-sample dump metrics from the last PP stage; strip ``dump/`` prefix.
+        dyn-CP(with routing_info) reverse-reroutes first."""
         if not self.should_dump_metrics:
             return
-        if is_pipeline_last_stage():
-            dumped_loss_fn_metrics = [
-                {
-                    k: sample[k][idx]
-                    for k in dump_metrics_keys if k in sample and sample[k] is not None
-                } for sample in metrics_micro_batch
-                for idx in range(sample[dump_metrics_keys[0]].shape[0])
-            ]
+        if routing_info is not None:
+            dumped_loss_fn_metrics = self._reverse_dyn_cp_dumped_metrics(
+                dump_metrics_micro_batch,
+                packed_batches,
+                routing_info,
+            )
+        elif is_pipeline_last_stage():
+            dumped_loss_fn_metrics = []
+            for sample in dump_metrics_micro_batch:
+                batch_size = next(
+                    (v.shape[0] for v in sample.values() if v is not None and torch.is_tensor(v)),
+                    None,
+                )
+                if batch_size is None:
+                    continue
+                for idx in range(batch_size):
+                    dumped_loss_fn_metrics.append(
+                        {
+                            k[len("dump/"):]: v[idx].clone()
+                            for k, v in sample.items() if v is not None
+                        }
+                    )
         else:
             dumped_loss_fn_metrics = []
-        dumped_loss_fn_metrics = [dumped_loss_fn_metrics]
+        obj = [dumped_loss_fn_metrics]
         torch.distributed.broadcast_object_list(
-            dumped_loss_fn_metrics,
+            obj,
             src=get_pipeline_model_parallel_last_rank(),
-            group=get_pipeline_model_parallel_group()
+            group=get_pipeline_model_parallel_group(),
         )
-        metrics["dumped_loss_fn_metrics"] = dumped_loss_fn_metrics[0]
+        metrics["dumped_loss_fn_metrics"] = obj[0]
 
-    def _run_dyn_cp_training(
+    def _reverse_dyn_cp_dumped_metrics(
+        self,
+        dump_metrics_micro_batch,
+        packed_batches,
+        routing_info,
+    ):
+        """Last PP: scatter dump to ``[T-1]`` and reverse-reroute to original DP order."""
+        dp_cp_group = mpu.get_data_parallel_group(with_context_parallel=True)
+        if not is_pipeline_last_stage():
+            return []
+        assert packed_batches is not None, "dyn-CP dump reverse requires packed_batches"
+        per_gid = build_per_gid_fullseq_dump(dump_metrics_micro_batch, packed_batches)
+        if per_gid:
+            sample = next(iter(per_gid.values()))
+            local_keys = sorted(sample)
+            local_dtypes = {k: sample[k].dtype for k in local_keys}
+            local_trailing_shapes = {k: tuple(sample[k].shape[1:]) for k in local_keys}
+            if any(
+                set(fields) != set(local_keys) or any(
+                    fields[key].dtype != local_dtypes[key] or
+                    tuple(fields[key].shape[1:]) != local_trailing_shapes[key] for key in local_keys
+                ) for fields in per_gid.values()
+            ):
+                raise ValueError("dyn-CP dump field specs disagree within this rank")
+        else:
+            local_keys, local_dtypes, local_trailing_shapes = [], {}, {}
+        gathered = [None] * dp_cp_group.size()
+        dist.all_gather_object(
+            gathered,
+            (local_keys, local_dtypes, local_trailing_shapes),
+            group=dp_cp_group,
+        )
+        dump_keys, dtypes, trailing_shapes = next(
+            ((keys, types, shapes) for keys, types, shapes in gathered if keys),
+            ([], {}, {}),
+        )
+        assert dump_keys, "dyn-CP dump produced no per-token fields"
+        assert all(
+            not keys or (keys == dump_keys and types == dtypes and shapes == trailing_shapes)
+            for keys, types, shapes in gathered
+        ), "dyn-CP dump field specs disagree across DP×CP ranks"
+        return reverse_and_collect_dump_metrics(
+            per_gid,
+            routing_info,
+            dp_cp_group,
+            dump_keys,
+            dtypes,
+            trailing_shapes,
+        )
+
+    def collate_microbatch_metrics(
+        self,
+        metric_prefix: str,
+        metrics_micro_batch: list[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """Collate per-microbatch metrics into ``{prefix/key: list}`` for DP reduce.
+
+        Drops ``dump/`` keys and moves CUDA tensors to CPU. Nested lists are
+        extended in place so each value is ready for
+        ``reduce_metrics_across_data_parallel_group``.
+        """
+        def _to_cpu(val: Any) -> Any:
+            if isinstance(val, torch.Tensor) and val.is_cuda:
+                return val.detach().cpu()
+            if isinstance(val, list):
+                return [_to_cpu(v) for v in val]
+            return val
+
+        metrics: Dict[str, List[Any]] = {}
+        if len(metrics_micro_batch) == 0:
+            return metrics
+
+        for key in metrics_micro_batch[0].keys():
+            # 过滤 "dump/" 开头的 key
+            if key.startswith("dump/"):
+                continue
+            for metric in metrics_micro_batch:
+                assert key in metric, f"key {key} not in metric {metric}"
+                val = _to_cpu(metric[key])
+                if not isinstance(val, list):
+                    val = [val]
+                metrics.setdefault(f"{metric_prefix}/{key}", []).extend(val)
+
+        return metrics
+
+    def _compute_step_gbs_and_token_cnt(
+        self,
+        batch: List[Dict[str, Any]],
+    ) -> Tuple[int, int, torch.Tensor]:
+        """All-reduce gbs / effective_gbs / token_cnt for this train step.
+
+        Must be called on the **pre-reroute** per-sample batch (before dyn-CP
+        packing). CP siblings share the same sample list under static CP, so
+        counts are reduced over the DP group only.
+
+        ``sample_mask`` is all-or-nothing: if any sample has it, every sample
+        must have it. A sample is dead when its mask is 0/False; otherwise
+        alive. When the key is absent, ``effective_gbs == gbs``.
+
+        ``gbs`` is the actual post-conversion sample count and may differ from
+        the nominal trajectory count in ``training.train_gbs``.
+        """
+        device = torch.cuda.current_device()
+        local_stats = torch.zeros(3, device=device, dtype=torch.float32)
+
+        local_stats[0] = float(len(batch))
+        if "sample_mask" in batch[0]:
+            local_stats[1] = torch.stack([b["sample_mask"] for b in batch]).float().sum()
+        else:
+            local_stats[1] = float(len(batch))
+        for b in batch:
+            local_stats[2] += b["mask"].float().sum()
+        dist.all_reduce(local_stats, group=mpu.get_data_parallel_group())
+
+        gbs = int(local_stats[0].item())
+        effective_gbs = int(local_stats[1].item())
+        token_cnt = local_stats[2]
+        return gbs, effective_gbs, token_cnt
+
+    def _compute_pretrain_packed_batch_stats(
+        self,
+        microbatches: List[Dict[str, Any]],
+    ) -> Tuple[int, int, int, int]:
+        """Local packed-THD stats (sum over microbatches).
+
+        Callers log under ``*_sum`` keys and DP-reduce via
+        ``reduce_metrics_across_data_parallel_group_gloo``.
+        """
+        num_samples = 0
+        num_tokens = 0
+        num_pad_tokens = 0
+        num_label_tokens = 0
+        for mb in microbatches:
+            assert "cu_seqlens_padded" in mb, "packed mb missing cu_seqlens_padded"
+            assert "cu_seqlens" in mb, "packed mb missing cu_seqlens"
+            assert "loss_mask" in mb, "packed mb missing loss_mask"
+            num_samples += int(mb["cu_seqlens_padded"].shape[0] - 1)
+            num_tokens += int(mb["cu_seqlens"][-1].item())
+            num_pad_tokens += int(mb["cu_seqlens_padded"][-1].item())
+            num_label_tokens += int(mb["loss_mask"].float().sum().item())
+
+        num_pad_tokens -= num_tokens
+        assert num_pad_tokens >= 0, "num_pad_tokens < 0"
+        return num_samples, num_tokens, num_label_tokens, num_pad_tokens
+
+    def _update_policy(
         self,
         batch: List[Dict[str, Any]],
         num_microbatches: int,
-        *,
-        converter,
-        forward_step_func,
-        metric_prefix: str,
-        log_tag: str,
-        forward_only: bool = False,
-    ) -> Dict[str, Any]:
-        """Shared Dynamic CP pipeline for both RL (GRPO/PPO) and SFT paths.
-
-        Convert samples → run scheduler → fwd/bwd → aggregate per-microbatch
-        metrics on the last rank → broadcast to every rank over the CPU group.
-        """
-        # Dynamic CP currently does not support per-sample dump_metrics: the
-        # per-token fields are reshuffled across DPxCP via all_to_all and
-        # multiple original samples are packed into one THD microbatch, so the
-        # shape/order the dump path expects no longer holds.
-        assert not getattr(self, "should_dump_metrics", False), (
-            "Dynamic CP is not compatible with ppo_dump_metrics_interval > 0"
-        )
-        # MTP path is not yet wired through get_batch_for_dyn_cp.
-        assert self.config.policy.model_arch != "deepseek_v3", (
-            "Dynamic CP does not yet support MTP-using architectures (deepseek_v3)"
-        )
-
-        dyn_cp_cfg = self.dist_config
-        max_seqlen = dyn_cp_cfg.max_seqlen_per_dp_cp_rank
-        min_cp = dyn_cp_cfg.min_dynamic_context_parallel_size
-
-        log(
-            f"[{log_tag}] batch_size={len(batch)} max_seqlen_per_rank={max_seqlen} min_cp={min_cp}",
-            rank=0,
-        )
-
-        dyn_cp_samples = converter(batch)
-        max_seqlen_actual = max(int(s["original_seq_len"].item()) for s in dyn_cp_samples)
-        (
-            dyn_cp_data_iter,
-            dyn_cp_num_micro,
-            dyn_cp_seqlen_sum,
-            dyn_cp_seqlen_sq_sum,
-        ) = run_dyn_cp_schedule(
-            dyn_cp_samples,
-            num_microbatches,
-            max_seqlen_per_dp_cp_rank=max_seqlen,
-            min_cp_size=min_cp,
-        )
-        log(f"[{log_tag}] scheduled num_micro_batches={dyn_cp_num_micro}", rank=0)
-
-        metrics_micro_batch = get_forward_backward_func()(
-            forward_step_func=forward_step_func,
-            data_iterator=dyn_cp_data_iter,
-            model=self.model,
-            num_microbatches=dyn_cp_num_micro,
-            forward_only=forward_only,
-            seq_length=max_seqlen,
-            decoder_seq_length=max_seqlen,
-            micro_batch_size=1,
-        )
-
-        aggregated = self._aggregate_metrics(metrics_micro_batch)
-
-        metrics: Dict[str, Any] = {}
-        if is_last_rank():
-            metrics = {
-                f"{metric_prefix}/seq_length": max_seqlen_actual,
-                f"{metric_prefix}/dyn_cp_max_seqlen_per_rank": max_seqlen,
-                f"{metric_prefix}/dyn_cp_num_micro_batches": dyn_cp_num_micro,
-                f"{metric_prefix}/dyn_cp_seqlen_sum": dyn_cp_seqlen_sum,
-                f"{metric_prefix}/dyn_cp_seqlen_sq_sum": dyn_cp_seqlen_sq_sum,
-            }
-            for key, val in aggregated.items():
-                metrics[f"{metric_prefix}/{key}"] = val
-
-        obj_list = [metrics]
-        torch.distributed.broadcast_object_list(
-            obj_list, get_last_rank(cpu_group()), group=cpu_group()
-        )
-        result = obj_list[0]
-        return result
-
-    def _update_policy_dyn_cp(self, batch: List[Dict[str, Any]], num_microbatches: int):
-        """Policy update with Dynamic Context Parallel scheduling."""
-        return self._run_dyn_cp_training(
-            batch,
-            num_microbatches,
-            converter=convert_rl_samples_to_dyn_cp_format,
-            forward_step_func=self.rl_forward_step_dyn_cp(),
-            metric_prefix="policy",
-            log_tag="TRAIN-DYN-CP",
-            forward_only=False,
-        )
-
-    def _update_policy(self, batch: List[Dict[str, Any]], num_microbatches: int):
-        if self.dist_config.dynamic_context_parallel:
-            return self._update_policy_dyn_cp(batch, num_microbatches)
-
+        routing_info=None,
+    ):
         policy_config = self.policy_config
-
-        seq_length = get_batches_max_seqlen(batch, self.training_config.pad_to_mulitiple_of)
-        if policy_config.dynamic_mbs_target_seqlen is not None:
-            seq_length = get_max_seqlen_within_dp(seq_length)
-        else:
-            seq_length = get_max_seqlen_within_ep(seq_length)
-
+        dyn_cp = self.dist_config.dynamic_context_parallel
+        batch_size = len(batch)
         dynamic_num_microbatches = 0
         dynamic_mbs = 0
-        batch_size = len(batch)
+        dyn_cp_max_local_cp = None
 
-        if policy_config.dynamic_mbs_target_seqlen is not None:
-            dynamic_mbs = policy_config.dynamic_mbs_target_seqlen // seq_length * self.training_config.train_mbs
-            if dynamic_mbs == 0:
-                dynamic_mbs = 1
-            dynamic_mbs = min(policy_config.dynamic_mbs_limit, dynamic_mbs)
-            while dynamic_mbs >= 1:
-                if batch_size % dynamic_mbs == 0:
-                    dynamic_num_microbatches = batch_size // dynamic_mbs
-                    break
-                else:
-                    dynamic_mbs -= 1
-            if dynamic_num_microbatches > 0:
-                assert dynamic_num_microbatches * dynamic_mbs == batch_size, \
-                    f"{dynamic_mbs=} {dynamic_num_microbatches=} {batch_size=} mismatch!"
+        if dyn_cp:
+            if self.should_dump_metrics:
+                assert routing_info is not None, (
+                    "dyn-CP dump requires routing_info from rl_reroute_data_for_dynamic_cp"
+                )
+            assert self.config.policy.model_arch != "deepseek_v3", (
+                "Dynamic CP does not yet support MTP-using architectures (deepseek_v3)"
+            )
+            # batch is already rerouted into packed THD microbatches upstream.
+            max_seqlens = []
+            local_cp_sizes = []
+            for b in batch:
+                # Use actual max sub-seqlen from packed microbatches.
+                ms = b.get('max_seqlen', None)
+                if ms is not None:
+                    max_seqlens.append(ms.item() if torch.is_tensor(ms) else int(ms))
+                lcp = b.get('local_cp_size', None)
+                if lcp is not None:
+                    local_cp_sizes.append(lcp.item() if torch.is_tensor(lcp) else int(lcp))
+            seq_length = max(
+                max_seqlens
+            ) if max_seqlens else self.dist_config.max_seqlen_per_dp_cp_rank
+            dyn_cp_max_local_cp = max(local_cp_sizes) if local_cp_sizes else 1
+            # Reroute leaves per-rank packs different; report / use DP×CP global max.
+            stats = torch.tensor(
+                [seq_length, dyn_cp_max_local_cp],
+                dtype=torch.int32,
+                device=torch.cuda.current_device(),
+            )
+            torch.distributed.all_reduce(
+                stats,
+                op=torch.distributed.ReduceOp.MAX,
+                group=mpu.get_data_parallel_group(with_context_parallel=True),
+            )
+            seq_length = int(stats[0].item())
+            dyn_cp_max_local_cp = int(stats[1].item())
+            actual_num_microbatches = num_microbatches
+            micro_batch_size = 1
+        else:
+            seq_length = get_batches_max_seqlen(batch, self.training_config.pad_to_mulitiple_of)
+            if policy_config.dynamic_mbs_target_seqlen is not None:
+                seq_length = get_max_seqlen_within_dp(seq_length)
+            else:
+                seq_length = get_max_seqlen_within_ep(seq_length)
 
-        enable_dynamic_mbs = True if dynamic_num_microbatches > 0 else False
+            if policy_config.dynamic_mbs_target_seqlen is not None:
+                dynamic_mbs = policy_config.dynamic_mbs_target_seqlen // seq_length * self.training_config.train_mbs
+                if dynamic_mbs == 0:
+                    dynamic_mbs = 1
+                dynamic_mbs = min(policy_config.dynamic_mbs_limit, dynamic_mbs)
+                while dynamic_mbs >= 1:
+                    if batch_size % dynamic_mbs == 0:
+                        dynamic_num_microbatches = batch_size // dynamic_mbs
+                        break
+                    else:
+                        dynamic_mbs -= 1
+                if dynamic_num_microbatches > 0:
+                    assert dynamic_num_microbatches * dynamic_mbs == batch_size, \
+                        f"{dynamic_mbs=} {dynamic_num_microbatches=} {batch_size=} mismatch!"
+
+            actual_num_microbatches = (
+                dynamic_num_microbatches if dynamic_num_microbatches > 0 else num_microbatches
+            )
+            micro_batch_size = (
+                dynamic_mbs if dynamic_num_microbatches > 0 else self.training_config.train_mbs
+            )
+
+        enable_dynamic_mbs = dynamic_num_microbatches > 0
         log(
             f"[TRAIN] {seq_length=} {batch_size=} {num_microbatches=} {enable_dynamic_mbs=} {dynamic_num_microbatches=} {dynamic_mbs=}",
             rank=0
         )
+        self.batch_iters = 0
+        self.total_iters = actual_num_microbatches
+        rl_train_log_suffix = " (dyn_cp)" if dyn_cp else ""
+        self.batch_log_str = f"rl_train{rl_train_log_suffix} microbatch "
+        self._step_num_microbatches = actual_num_microbatches
 
-        data_iter = get_iterator_k_split_list(
-            batch, dynamic_num_microbatches if enable_dynamic_mbs else num_microbatches
-        )
-
+        data_iter = get_iterator_k_split_list(batch, actual_num_microbatches)
         fwd_bwd_function = get_forward_backward_func()
 
         metrics_micro_batch = fwd_bwd_function(
             forward_step_func=self.rl_forward_step(seq_length),
             data_iterator=data_iter,
             model=self.model,
-            num_microbatches=dynamic_num_microbatches if enable_dynamic_mbs else num_microbatches,
+            num_microbatches=actual_num_microbatches,
             forward_only=False,
             seq_length=seq_length,
             decoder_seq_length=seq_length,
-            micro_batch_size=dynamic_mbs if enable_dynamic_mbs else self.training_config.train_mbs,
+            micro_batch_size=micro_batch_size,
         )
+        dump_metrics_micro_batch = self._extract_dump_metrics_micro_batch(metrics_micro_batch)
 
         metrics = {}
-        dump_metrics_keys = [
-            "curr_logprobs",
-            "per_token_entropy",
-            "topk_logprobs",
-            "topk_token_ids",
-            "ppo_ratio_unclamped",
-            "is_ppo_ratio_clamped",
-            "mask",
-        ]
         if is_pipeline_last_stage() and len(metrics_micro_batch) > 0:
             token_level_accumulated = {}
             scalar_accumulated = {}
+            histogram_accumulated = {}
+
+            # Dyn-CP collaborators each compute the same full reconstructed
+            # loss/metrics for a local_cp_size>1 microbatch. Dividing by
+            # local_cp_size before the DP×CP all_reduce keeps each sample
+            # counted once (otherwise long CP-expanded MBs dominate).
+            # Dyn-CP: batch items are already packed MBs (1:1 with metrics).
+            # Non-dyn-CP: batch is samples; metrics are per microbatch.
+            if dyn_cp:
+                assert len(metrics_micro_batch) == len(batch), (
+                    f"metrics_micro_batch={len(metrics_micro_batch)} != batch={len(batch)}"
+                )
+                mb_cp_sizes = []
+                for mb in batch:
+                    lcp = mb.get("local_cp_size", 1)
+                    mb_cp_sizes.append(float(lcp.item() if torch.is_tensor(lcp) else lcp))
+                mb_cp_scale = torch.tensor(
+                    mb_cp_sizes,
+                    dtype=torch.float32,
+                    device=torch.cuda.current_device(),
+                )
+            else:
+                mb_cp_scale = torch.ones(
+                    len(metrics_micro_batch),
+                    dtype=torch.float32,
+                    device=torch.cuda.current_device(),
+                )
 
             for key in metrics_micro_batch[0].keys():
-                if key in dump_metrics_keys:
+                if key.startswith("dump/"):
                     continue
                 # values are
                 # [
@@ -1642,28 +3063,56 @@ class ForwardStepMixin(RouterReplayMixin):
                 values = torch.stack([loss_reduced[key] for loss_reduced in metrics_micro_batch])
                 if values.dim() == 2 and values.shape[1] == 2:
                     # [[sum, count], ...] metrics
+                    values = values / mb_cp_scale.unsqueeze(1).to(device=values.device)
                     token_level_accumulated[key] = values.sum(dim=0)
+                elif key.endswith("_histogram"):
+                    # histogram vectors are already counts; scale per-MB.
+                    values = values / mb_cp_scale.unsqueeze(1).to(device=values.device)
+                    histogram_accumulated[key] = values.sum(dim=0)
                 else:
                     # [scalar, ...] metrics
-                    scalar_accumulated[key] = values.mean()
+                    if key.endswith("_min"):
+                        scalar_accumulated[key] = values.min()
+                    elif key.endswith("_max"):
+                        scalar_accumulated[key] = values.max()
+                    else:
+                        scalar_accumulated[key] = values.mean()
 
             if token_level_accumulated:
                 tk_keys = sorted(token_level_accumulated.keys())
                 all_vals = torch.stack([token_level_accumulated[k] for k in tk_keys])
-                torch.distributed.all_reduce(all_vals, group=mpu.get_data_parallel_group())
+                torch.distributed.all_reduce(
+                    all_vals, group=mpu.get_data_parallel_group(with_context_parallel=dyn_cp)
+                )
                 for i, k in enumerate(tk_keys):
                     token_level_accumulated[k] = all_vals[i]
 
+            for key in sorted(histogram_accumulated):
+                torch.distributed.all_reduce(
+                    histogram_accumulated[key],
+                    group=mpu.get_data_parallel_group(with_context_parallel=dyn_cp),
+                )
+
+            histogram_metrics = finalize_histogram_metrics(
+                self.ppo_config.loss_func,
+                self.config,
+                histogram_accumulated,
+            )
+
             if is_last_rank():
                 metrics = {"policy/seq_length": seq_length}
+                if dyn_cp_max_local_cp is not None:
+                    metrics["policy/dyn_cp_local_cp_max"] = dyn_cp_max_local_cp
                 for key, val in token_level_accumulated.items():
-                    metrics[f"policy/{key}"] = (val[0] / val[1].clamp(min=1)).cpu().item()
+                    metric_key = key if key.startswith("eos/") else f"policy/{key}"
+                    metrics[metric_key] = (val[0] / val[1].clamp(min=1)).cpu().item()
                 for key, val in scalar_accumulated.items():
+                    metric_key = key if key.startswith("eos/") else f"policy/{key}"
+                    metrics[metric_key] = val.cpu().item()
+                for key, val in histogram_metrics.items():
                     metrics[f"policy/{key}"] = val.cpu().item()
 
-        aux_metrics = self._collect_aux_metrics(
-            dynamic_num_microbatches if enable_dynamic_mbs else num_microbatches
-        )
+        aux_metrics = self._collect_aux_metrics(actual_num_microbatches)
         metrics.update(aux_metrics)
         obj_list = [metrics]
         torch.distributed.broadcast_object_list(
@@ -1671,17 +3120,65 @@ class ForwardStepMixin(RouterReplayMixin):
         )
         metrics = obj_list[0]
 
-        self._broadcast_dumped_metrics(metrics, metrics_micro_batch, dump_metrics_keys)
+        self._broadcast_dumped_metrics(
+            metrics,
+            dump_metrics_micro_batch,
+            packed_batches=batch if routing_info is not None else None,
+            routing_info=routing_info,
+        )
 
         return metrics
 
-    # 下面是 finetune 相关才用到的函数
+    def _resolve_mcore_finetune_loss(self, loss_name: str):
+        # FSDP2 ignores training.use_legacy_loss; this helper is mcore-only.
+        if self.training_config.use_legacy_loss:
+            return get_policy_loss_fn(loss_name), FinetuneLossInput
+        from gpatch_v4.training_backend.loss.mcore_specific_loss import (
+            FinetuneLossInput as NewFinetuneLossInput,
+        )
+        return get_loss_fn("mcore", loss_name), NewFinetuneLossInput
+
+    def _resolve_mcore_value_loss(self):
+        if self.training_config.use_legacy_loss:
+            return get_policy_loss_fn("ppo_value_loss")
+        return get_loss_fn("mcore", "ppo_value_loss")
+
+    def _return_sequence_mean_loss_for_megatron(
+        self,
+        bwd_sum: torch.Tensor,
+        metrics_dict: Dict[str, Any],
+        *,
+        num_microbatches: int,
+        global_batch_size: int,
+    ):
+        """Package packed sequence sums for Megatron.
+
+        Megatron divides a 3-tuple loss by both ``num_tokens`` and the number
+        of microbatches when ``calculate_per_token_loss=False``, while DP×CP
+        DDP averages all participating ranks. This compensation makes the
+        effective gradient the mean over ``global_batch_size`` sequences.
+        """
+        assert global_batch_size > 0
+        dp_cp_size = mpu.get_data_parallel_world_size(with_context_parallel=True)
+        scaled_loss = bwd_sum * num_microbatches / global_batch_size * dp_cp_size
+        return (
+            scaled_loss,
+            torch.tensor(1, dtype=torch.int, device=bwd_sum.device),
+            metrics_dict,
+        )
+
     def _finetune_func(
         self,
+        num_microbatches: int,
         seq_length: int,
         microbatch_loss_reweight: Optional[float] = None,
     ):
-        def fwd_output_and_loss_func(seq_length, microbatch_loss_reweight, data_iterator, model):
+        cur_mbs_step = 0
+
+        def fwd_output_and_loss_func(
+            num_microbatches, seq_length, microbatch_loss_reweight, data_iterator, model
+        ):
+            nonlocal cur_mbs_step
             batches: List[Dict[str, Any]] = next(data_iterator)
             unwrapped_model = unwrap_model(model)
 
@@ -1695,40 +3192,239 @@ class ForwardStepMixin(RouterReplayMixin):
                 self.tokenizer.pad_token_id,
                 comput_attn_mask=self.training_config.comput_attn_mask,
                 pad_with_random_token=self.config.training.moe_pad_with_random_tokens,
-                input_teacher_logits=getattr(self.config.training, "enable_teacher_kl_loss", False),
+                input_teacher_hidden_states=getattr(
+                    self.config.training, "enable_teacher_kl_loss", False
+                ),
                 vocab_size=self.vocab_size,
             )
 
+            rng_states = getattr(self, "_gradcache_rng_states", None)
+            if rng_states:
+                assert cur_mbs_step < len(rng_states)
+                _set_all_rng_states(*rng_states[cur_mbs_step])
+            fp32_output = not self.training_config.return_hidden_states_for_ce
             if not self.policy_config.ppo_pack_seq:
-                parallel_logits = model(**fwd_kwargs)
+                model_output = model(**fwd_kwargs, fp32_output=fp32_output)
             else:
-                parallel_logits = gptmodel_pack_foward(unwrapped_model, batch, fwd_kwargs)
+                assert not self.training_config.return_hidden_states_for_ce, "暂不支持"
+                model_output = gptmodel_pack_foward(unwrapped_model, batch, fwd_kwargs, self.config)
+            if isinstance(model_output, tuple):
+                model_output = model_output[0]
 
-            if isinstance(parallel_logits, tuple):
-                parallel_logits = parallel_logits[0]
-            assert isinstance(parallel_logits, torch.Tensor)
+            def loss_func(model_output):
+                if self.training_config.return_hidden_states_for_ce:
+                    assert isinstance(model_output, dict)
+                    assert model_output["hidden_states"].dtype == torch.bfloat16
+                else:
+                    assert isinstance(model_output, torch.Tensor)
 
-            def loss_func(parallel_logits):
-                loss_fn = get_policy_loss_fn(self.training_config.loss_func)
+                nonlocal cur_mbs_step
+                loss_fn, loss_input_cls = self._resolve_mcore_finetune_loss(
+                    self.training_config.loss_func
+                )
                 batch["should_dump_metrics"] = self.should_dump_metrics
-                loss_input = FinetuneLossInput(
-                    logits=parallel_logits,
+                loss_input = loss_input_cls(
+                    logits=model_output if isinstance(model_output, torch.Tensor) else None,
                     batch=batch,
                     unwrapped_model=unwrapped_model,
+                    calculate_per_token_loss=self.calc_per_token_loss,
+                    cu_seqlens_padded=(
+                        batch.get("cu_seqlens_padded")
+                        if self.dist_config.dynamic_context_parallel else None
+                    ),
+                    local_cp_size=batch.get("local_cp_size", 1),
+                    cp_partition_mode=_cp_partition_mode_from_fwd_kwargs(fwd_kwargs),
                     skip_cp_loss_reduce=self.calc_per_token_loss,
+                    linear_ce_input=model_output if isinstance(model_output, dict) else None,
+                    cp_group=batch.get("cp_group", None),
+                    teacher_output_weight=self.teacher_output_weight,
+                    cur_mbs_step=cur_mbs_step,
+                    num_mbs=num_microbatches,
                 )
                 result = loss_fn(self.config, loss_input)
+                if (self.dist_config.dynamic_context_parallel and not self.calc_per_token_loss):
+                    # Custom-loss contract matches packed pretrain: aggregate
+                    # CP-local tokens into per-sequence sums before returning.
+                    assert len(result) == 3, (
+                        "dynamic-CP SFT sequence-mean loss must return "
+                        "(bwd_sum, sample_count, metrics)"
+                    )
+                    global_batch_size = self.training_config.train_gbs
+                    assert global_batch_size is not None
+                    result = self._return_sequence_mean_loss_for_megatron(
+                        result[0],
+                        result[2],
+                        num_microbatches=num_microbatches,
+                        global_batch_size=global_batch_size,
+                    )
                 if microbatch_loss_reweight is not None:
                     # Reweight the per-microbatch loss so that, after Megatron
                     # divides by group_num_microbatches internally, the effective
                     # per-microbatch contribution is 1/total_num_microbatches.
                     result = (result[0] * microbatch_loss_reweight, ) + result[1:]
+                cur_mbs_step += 1
                 batch.pop("should_dump_metrics", None)
                 return result
 
-            return parallel_logits, loss_func
+            return model_output, loss_func
 
-        return partial(fwd_output_and_loss_func, seq_length, microbatch_loss_reweight)
+        return partial(
+            fwd_output_and_loss_func, num_microbatches, seq_length, microbatch_loss_reweight
+        )
+
+    def _pretrain_func(self, seq_length: int):
+        """Lean packed-THD forward: model ``pretrain_packed`` + loss."""
+        def fwd_output_and_loss_func(seq_length, data_iterator, model):
+            microbatches: List[Dict[str, Any]] = next(data_iterator)
+            assert len(microbatches
+                      ) == 1, (f"pretrain expects micro_batch_size=1, got {len(microbatches)}")
+            unwrapped_model = unwrap_model(model)
+            batch, fwd_kwargs = self.prepare_data.pretrain_packed(microbatches[0])
+
+            fp32_output = not self.training_config.return_hidden_states_for_ce
+            model_output = model(**fwd_kwargs, fp32_output=fp32_output)
+            if isinstance(model_output, tuple):
+                model_output = model_output[0]
+            if self.training_config.return_hidden_states_for_ce and mpu.is_pipeline_last_stage():
+                assert isinstance(model_output, dict)
+                assert model_output["hidden_states"].dtype == torch.bfloat16
+            else:
+                assert isinstance(model_output, torch.Tensor)
+
+            def loss_func(model_output):
+                loss_fn, loss_input_cls = self._resolve_mcore_finetune_loss(
+                    self.training_config.loss_func
+                )
+                loss_input = loss_input_cls(
+                    logits=model_output if isinstance(model_output, torch.Tensor) else None,
+                    batch=batch,
+                    unwrapped_model=unwrapped_model,
+                    calculate_per_token_loss=self.calc_per_token_loss,
+                    cu_seqlens_padded=batch["cu_seqlens_padded"],
+                    local_cp_size=1,
+                    skip_cp_loss_reduce=self.calc_per_token_loss,
+                    linear_ce_input=model_output if isinstance(model_output, dict) else None,
+                    cp_group=batch["cp_group"],
+                )
+                result = loss_fn(self.config, loss_input)
+                if not self.calc_per_token_loss:
+                    # Custom-loss contract in sequence mode:
+                    # (sum of per-sequence losses, local sample count, metrics).
+                    # The backend applies step-global sequence normalization.
+                    assert len(result) == 3, (
+                        "packed pretrain sequence-mean loss must return "
+                        "(bwd_sum, sample_count, metrics)"
+                    )
+                    result = self._return_sequence_mean_loss_for_megatron(
+                        result[0],
+                        result[2],
+                        num_microbatches=self._step_num_microbatches,
+                        global_batch_size=self._step_pretrain_global_batch_size,
+                    )
+                return result
+
+            return model_output, loss_func
+
+        return partial(fwd_output_and_loss_func, seq_length)
+
+    def _pretrain_step(
+        self,
+        microbatches: List[Dict[str, Any]],
+        num_microbatches: int,
+        forward_only: bool = False,
+    ) -> Dict[str, Any]:
+        """Run fwd/bwd on packed microbatches (CPU ok; H2D per mb in forward)."""
+        assert num_microbatches == len(microbatches)
+        assert num_microbatches >= 1
+        max_seq_length = max(int(mb["tokens"].shape[-1]) for mb in microbatches)
+        if self.training_config.loss_func == "square_averaging_cross_entropy":
+            update_square_averaging_token_len(microbatches, max_seq_length)
+        self._step_num_microbatches = num_microbatches
+        if not self.calc_per_token_loss:
+            assert self.training_config.loss_func in ("cross_entropy", "custom"), (
+                "packed pretrain with calculate_per_token_loss=False currently "
+                "supports training.loss_func='cross_entropy' or 'custom' only"
+            )
+            local_num_sequences = sum(
+                int(mb["cu_seqlens_padded"].shape[0] - 1) for mb in microbatches
+            )
+            global_num_sequences = torch.tensor(
+                local_num_sequences,
+                dtype=torch.int64,
+                device=torch.cuda.current_device(),
+            )
+            dist.all_reduce(
+                global_num_sequences,
+                group=mpu.get_data_parallel_group(with_context_parallel=True),
+            )
+            self._step_pretrain_global_batch_size = int(global_num_sequences.item())
+            assert self._step_pretrain_global_batch_size > 0
+
+        # get_iterator_k_split_list expects a flat sample list; wrap each mb.
+        data_iter = get_iterator_k_split_list(microbatches, num_microbatches)
+        fwd_bwd_function = get_forward_backward_func()
+        metrics_micro_batch = fwd_bwd_function(
+            forward_step_func=self._pretrain_func(max_seq_length),
+            data_iterator=data_iter,
+            model=self.model,
+            num_microbatches=num_microbatches,
+            forward_only=forward_only,
+            seq_length=max_seq_length,
+            decoder_seq_length=max_seq_length,
+            micro_batch_size=1,
+        )
+        if self.training_config.loss_func == "square_averaging_cross_entropy":
+            for microbatch_metrics in metrics_micro_batch:
+                lm_loss = microbatch_metrics.get("lm_loss")
+                if torch.is_tensor(lm_loss) and lm_loss.shape == (1, ):
+                    microbatch_metrics["lm_loss"] = lm_loss.squeeze(0)
+
+        metric_prefix = "eval" if forward_only else "pretrain"
+        metrics = self.collate_microbatch_metrics(metric_prefix, metrics_micro_batch)
+        metrics[f"{metric_prefix}/seq_length"] = max_seq_length
+        aux_metrics = self._collect_aux_metrics(num_microbatches)
+        if metrics:
+            metrics.update({f"{metric_prefix}/{k}": v for k, v in aux_metrics.items()})
+
+        return metrics
+
+    def _rm_train_func(self, seq_length: int):
+        """Forward+loss for Bradley-Terry reward-model training (output_scalar).
+
+        Reuses the scalar value head: ``model(...)`` returns ``[B, S, 1]``; the
+        ``rm_bt`` loss pools the last valid token and ranks chosen vs rejected.
+        """
+        def fwd_output_and_loss_func(seq_length, data_iterator, model):
+            assert not self.policy_config.ppo_pack_seq, \
+                "reward model training (v1) does not support ppo_pack_seq"
+            batches: List[Dict[str, Any]] = next(data_iterator)
+            unwrapped_model = unwrap_model(model)
+            batch, fwd_kwargs = self.prepare_data.rm_train(
+                batches,
+                seq_length,
+                self.tokenizer.pad_token_id,
+                comput_attn_mask=self.training_config.comput_attn_mask,
+                pad_with_random_token=self.config.training.moe_pad_with_random_tokens,
+                vocab_size=self.vocab_size,
+            )
+
+            model_output = model(**fwd_kwargs)
+            if isinstance(model_output, tuple):
+                model_output = model_output[0]
+            assert isinstance(model_output, torch.Tensor)
+
+            def loss_func(model_output):
+                loss_fn, loss_input_cls = self._resolve_mcore_finetune_loss("rm_bt")
+                loss_input = loss_input_cls(
+                    logits=model_output,
+                    batch=batch,
+                    unwrapped_model=unwrapped_model,
+                )
+                return loss_fn(self.config, loss_input)
+
+            return model_output, loss_func
+
+        return partial(fwd_output_and_loss_func, seq_length)
 
     def _calc_dynamic_mbs(self, len_batch, max_seq_length):
         dynamic_mbs_target_seqlen = self.policy_config.dynamic_mbs_target_seqlen
@@ -1748,15 +3444,29 @@ class ForwardStepMixin(RouterReplayMixin):
         """Default finetune forward-backward: uniform seq_length for all microbatches."""
         training_config = self.config.training
         dp_size = mpu.get_data_parallel_world_size()
-        # dpo batch 是 train_gbs 的两倍，因为每个 dpo 样本会出两个数据
-        gbs_factor = int(isinstance(self.config, DpoConfig)) + 1
+        # DPO expands each preference pair to [chosen, rejected] before this
+        # function, so its effective sample count and microbatch size are doubled.
+        gbs_factor = 2 if isinstance(self.config, DpoConfig) else 1
         if training_config.check_gbs_consistency and not self.dist_config.dynamic_context_parallel:
             assert training_config.train_gbs * gbs_factor == len(
                 batch
             ) * dp_size, f"{training_config.train_gbs=} {len(batch)=} {dp_size=}"
 
-        if self.config.debug.experimental_pad_to_max_length:
+        if isinstance(self.config, DpoConfig):
+            max_seq_length = self._get_dpo_forward_seq_length(batch)
+        if isinstance(self.config, (EmbeddingConfig, EmbeddingOffPolicyDistillConfig)):
+            max_seq_length = max([e['tokens'].shape[-1] for e in batch])
+        elif self.config.debug.experimental_pad_to_max_length:
             max_seq_length = self.config.training.seq_length
+        elif isinstance(self.config, RewardConfig):
+            # RM 样本此时还没有 'tokens'，只有 chosen_tokens/rejected_tokens（rm_train 才融合）。
+            pad = self.training_config.pad_to_mulitiple_of
+            max_token_len = max(
+                max(e["chosen_tokens"].shape[-1], e["rejected_tokens"].shape[-1]) for e in batch
+            )
+            max_seq_length = ((max_token_len + pad - 1) // pad) * pad
+            max_seq_length = get_max_seqlen_within_dp(max_seq_length)
+            max_seq_length = min(max_seq_length, training_config.seq_length)
         else:
             max_seq_length = get_batches_max_seqlen(batch, self.training_config.pad_to_mulitiple_of)
             max_seq_length = get_max_seqlen_within_dp(max_seq_length)
@@ -1770,18 +3480,34 @@ class ForwardStepMixin(RouterReplayMixin):
             dynamic_mbs = self._calc_dynamic_mbs(len(batch), max_seq_length)
             num_microbatches = len(batch) // dynamic_mbs
 
-        data_iter = get_iterator_k_split_list(batch, num_microbatches)
+        data_iter = get_iterator_k_split_list(
+            batch, num_microbatches, vpp_size=self.dist_config.virtual_pipeline_model_parallel_size
+        )
+        pipeline_micro_batch_size = divide(len(batch), num_microbatches)
+        expected_micro_batch_size = (
+            dynamic_mbs if training_config.use_dynamic_mbs else self.training_config.train_mbs *
+            gbs_factor
+        )
+        # Embedding 的数据集比较特殊
+        if not isinstance(self.config, (EmbeddingConfig, EmbeddingOffPolicyDistillConfig)):
+            assert pipeline_micro_batch_size == expected_micro_batch_size, (
+                f"{pipeline_micro_batch_size=} {expected_micro_batch_size=} "
+                f"{len(batch)=} {num_microbatches=} {gbs_factor=}"
+            )
+        if isinstance(self.config, RewardConfig):
+            forward_step_func = self._rm_train_func(max_seq_length)
+        else:
+            forward_step_func = self._finetune_func(num_microbatches, max_seq_length)
         fwd_bwd_function = get_forward_backward_func()
         metrics_micro_batch = fwd_bwd_function(
-            forward_step_func=self._finetune_func(max_seq_length),
+            forward_step_func=forward_step_func,
             data_iterator=data_iter,
             model=self.model,
             num_microbatches=num_microbatches,
             forward_only=forward_only,
             seq_length=max_seq_length,
             decoder_seq_length=max_seq_length,
-            micro_batch_size=dynamic_mbs
-            if training_config.use_dynamic_mbs else self.training_config.train_mbs,
+            micro_batch_size=pipeline_micro_batch_size,
         )
         return (
             metrics_micro_batch,
@@ -1861,7 +3587,9 @@ class ForwardStepMixin(RouterReplayMixin):
             data_iter = iter(regrouped_batches)
             metrics_micro_batch = fwd_bwd_function(
                 forward_step_func=self._finetune_func(
-                    max_seq_length, microbatch_loss_reweight=microbatch_loss_reweight
+                    group_num_microbatches,
+                    max_seq_length,
+                    microbatch_loss_reweight=microbatch_loss_reweight
                 ),
                 data_iterator=data_iter,
                 model=self.model,
@@ -1879,32 +3607,58 @@ class ForwardStepMixin(RouterReplayMixin):
         # hard to return dynamic_mbs here since it varies for each group
         return all_metrics, last_max_seq_length, None, total_num_microbatches
 
+    def _qat_step_context(self):
+        """Weight + attn activation QAT for one finetune fwd/bwd step."""
+        if qat_parameters_context is None:
+            return nullcontext()
+        # Prefer fp4 over fp8 when both are set (matches HF DSV4 MoE QAT order).
+        if getattr(self.policy_config, "fp4_qat", False):
+            qat_type = "fp4"
+        elif getattr(self.policy_config, "fp8_qat", False):
+            qat_type = "fp8"
+        else:
+            qat_type = None
+        return qat_parameters_context(self.model, qat_type=qat_type)
+
     def _finetune_step(
         self, batch: List[Dict[str, Any]], num_microbatches: int, forward_only: bool = False
     ):
         training_config = self.config.training
+        assert not (
+            self.dist_config.dynamic_context_parallel and self.should_dump_metrics
+        ), "SFT dump metrics with dynamic_context_parallel is not implemented yet"
 
-        if self.policy_config.smart_pad_train:
-            assert not self.dist_config.dynamic_context_parallel
-            metrics_micro_batch, max_seq_length, dynamic_mbs, actual_num_microbatches = (
-                self._finetune_step_smart_pad_fwd_bwd(batch, forward_only)
-            )
-        else:
-            metrics_micro_batch, max_seq_length, dynamic_mbs, actual_num_microbatches = (
-                self._finetune_step_default_fwd_bwd(batch, num_microbatches, forward_only)
-            )
+        if isinstance(self.config, RewardConfig):
+            assert not self.policy_config.smart_pad_train, \
+                "reward model training (v1) does not support smart_pad_train"
+            assert not self.dist_config.dynamic_context_parallel, \
+                "reward model training (v1) does not support dynamic_context_parallel"
+            assert not training_config.use_dynamic_mbs, \
+                "reward model training (v1) does not support use_dynamic_mbs"
+
+        # Type-select Linear/GroupedLinear weights, in-place simulate_qat for this step's forwards
+        with self._qat_step_context():
+            if self.policy_config.smart_pad_train:
+                assert not self.dist_config.dynamic_context_parallel
+                metrics_micro_batch, max_seq_length, dynamic_mbs, actual_num_microbatches = (
+                    self._finetune_step_smart_pad_fwd_bwd(batch, forward_only)
+                )
+            else:
+                metrics_micro_batch, max_seq_length, dynamic_mbs, actual_num_microbatches = (
+                    self._finetune_step_default_fwd_bwd(batch, num_microbatches, forward_only)
+                )
 
         metric_prefix = "finetune"
         if forward_only:
             metric_prefix = "eval"
         metrics = {}
-        dump_metrics_keys = ["mask", "per_token_entropy", "topk_logprobs", "topk_token_ids"]
+        dump_metrics_micro_batch = self._extract_dump_metrics_micro_batch(metrics_micro_batch)
         if is_pipeline_last_stage() and len(metrics_micro_batch) > 0:
             token_level_accumulated = {}
             scalar_accumulated = {}
 
             for key in metrics_micro_batch[0].keys():
-                if key in dump_metrics_keys:
+                if key.startswith("dump/"):
                     continue
                 values = torch.stack([loss_reduced[key] for loss_reduced in metrics_micro_batch])
                 if values.dim() == 2 and values.shape[1] == 2:
@@ -1943,11 +3697,13 @@ class ForwardStepMixin(RouterReplayMixin):
         )
         metrics = obj_list[0]
 
-        self._broadcast_dumped_metrics(metrics, metrics_micro_batch, dump_metrics_keys)
+        self._broadcast_dumped_metrics(metrics, dump_metrics_micro_batch)
 
         return metrics
 
-    def get_logits_output_only_func(self, seq_len, inference_only=True):
+    def get_logits_or_hidden_state_only_func(
+        self, seq_len, inference_only=True, return_logits=True
+    ):
         def logits_output_only_func(seq_len, dataloader_iter, model):
             batches: List[Dict[str, Any]] = next(dataloader_iter)
             # log for batch_get_*_logprobs
@@ -1968,7 +3724,21 @@ class ForwardStepMixin(RouterReplayMixin):
 
             if isinstance(output_tensor, tuple):
                 output_tensor = output_tensor[0]
-            assert isinstance(output_tensor, torch.Tensor)
+            if (not return_logits and mpu.is_pipeline_last_stage()):
+                assert self.training_config.use_linear_ce
+                assert isinstance(output_tensor, dict)
+                hidden_states = output_tensor["hidden_states"]
+                output_layer = output_tensor["output_layer"]
+                if getattr(output_layer, "sequence_parallel", False):
+                    hidden_states = (
+                        tensor_parallel.gather_from_sequence_parallel_region(
+                            hidden_states,
+                            tensor_parallel_output_grad=False,
+                        )
+                    )
+                output_tensor = hidden_states.transpose(0, 1).contiguous()
+            else:
+                assert isinstance(output_tensor, torch.Tensor)
 
             def id_func(output_tensor, non_loss_data=True):
                 # TODO(@nrwu): 检查 sp 情况下，此处 output tensor shape 是否应该是 [b, s, v//tp] ？
@@ -1979,11 +3749,22 @@ class ForwardStepMixin(RouterReplayMixin):
         return partial(logits_output_only_func, seq_len)
 
     @torch.no_grad()
-    def _compute_logits(self, model, batches_list: List[Dict[str, Any]], batch_log_str: str):
+    def _compute_logits_or_hidden_states_impl(
+        self,
+        model,
+        batches_list: List[Dict[str, Any]],
+        batch_log_str: str,
+        return_logits: bool = True,
+    ):
         total_samples = len(batches_list)
         self.batch_iters = 0
         self.batch_log_str = batch_log_str
-        if self.config.distill.enable_data_with_alpha:
+        if not return_logits:
+            assert self.training_config.use_linear_ce
+            num_microbatches = divide(total_samples, self.forward_only_mbs)
+            calc_batches_list = batches_list
+            self.total_iters = total_samples // self.forward_only_mbs
+        elif self.config.distill.enable_data_with_alpha:
             num_w_alpha = sum(1 for data in batches_list if data.get('offpd_loss_alpha', 0) > 0)
             num_w_alpah_ceil = (
                 num_w_alpha + self.forward_only_mbs - 1
@@ -1993,7 +3774,6 @@ class ForwardStepMixin(RouterReplayMixin):
             calc_batches_list = batches_list[:num_w_alpah_ceil]
             self.total_iters = (num_w_alpah_ceil) // self.forward_only_mbs
         else:
-            num_w_alpha = total_samples
             num_microbatches = divide(total_samples, self.forward_only_mbs)
             calc_batches_list = batches_list
             self.total_iters = total_samples // self.forward_only_mbs
@@ -2004,34 +3784,44 @@ class ForwardStepMixin(RouterReplayMixin):
 
         batch_iter = get_iterator_k_split_list(calc_batches_list, num_microbatches)
 
-        target_logits_dtype = torch.bfloat16 if self.config.training.teacher_logits_dtype == "bf16" else torch.float32
-        num_b_per_execution = self.config.training.num_batches_per_execution
-        num_chunks = (num_microbatches + num_b_per_execution - 1) // num_b_per_execution
+        target_logits_dtype = (
+            torch.bfloat16 if self.config.training.teacher_logits_dtype == "bf16" else torch.float32
+        )
+        exec_chunks = split_microbatches_per_execution(
+            num_microbatches,
+            self.config.training.num_batches_per_execution,
+        )
 
         fwd_bwd_function = get_forward_backward_func()
 
+        outputs = None
         if mpu.is_pipeline_last_stage():
-            assert self.vocab_size % mpu.get_tensor_model_parallel_world_size(
-            ) == 0, f"{self.vocab_size=} {mpu.get_tensor_model_parallel_world_size()=}"
             assert max_seq_length % mpu.get_context_parallel_world_size(
             ) == 0, f"{max_seq_length=} {mpu.get_context_parallel_world_size()=}"
-            vacab_size_shard = self.vocab_size // mpu.get_tensor_model_parallel_world_size()
             seq_length_shard = max_seq_length // mpu.get_context_parallel_world_size()
 
-            if self.logits_cpu_buffer is None or seq_length_shard > self.logits_cpu_buffer.shape[1]:
-                self.logits_cpu_buffer = torch.empty(
-                    (total_samples, seq_length_shard, vacab_size_shard),
-                    dtype=target_logits_dtype,
-                    device="cpu",
-                    pin_memory=True
-                )
-            offset = 0
+            if not return_logits:
+                outputs = []
+            else:
+                assert self.vocab_size % mpu.get_tensor_model_parallel_world_size(
+                ) == 0, f"{self.vocab_size=} {mpu.get_tensor_model_parallel_world_size()=}"
+                vacab_size_shard = self.vocab_size // mpu.get_tensor_model_parallel_world_size()
+                if self.logits_cpu_buffer is None or seq_length_shard > self.logits_cpu_buffer.shape[
+                    1]:
+                    self.logits_cpu_buffer = torch.empty(
+                        (total_samples, seq_length_shard, vacab_size_shard),
+                        dtype=target_logits_dtype,
+                        device="cpu",
+                        pin_memory=True
+                    )
+                offset = 0
 
-        for ni in range(num_chunks):
-            act_gas = min(num_b_per_execution, num_microbatches - ni * num_b_per_execution)
-            logits_list = fwd_bwd_function(
-                forward_step_func=self.get_logits_output_only_func(
-                    max_seq_length, inference_only=True
+        for act_gas in exec_chunks:
+            output_list = fwd_bwd_function(
+                forward_step_func=self.get_logits_or_hidden_state_only_func(
+                    max_seq_length,
+                    inference_only=True,
+                    return_logits=return_logits,
                 ),
                 data_iterator=batch_iter,
                 model=model,
@@ -2042,35 +3832,38 @@ class ForwardStepMixin(RouterReplayMixin):
                 collect_non_loss_data=True,
                 decoder_seq_length=max_seq_length,
             )
-
-            logits = None
             if mpu.is_pipeline_last_stage():
-                assert len(logits_list) > 0
-                assert len(logits_list) * logits_list[0].shape[
+                assert len(output_list) > 0
+                assert len(output_list) * output_list[0].shape[
                     0
-                ] == act_gas * self.forward_only_mbs, f"Expected {act_gas=}  {self.forward_only_mbs=} {len(logits_list)=} {logits_list[0].shape=}"
+                ] == act_gas * self.forward_only_mbs, f"Expected {act_gas=}  {self.forward_only_mbs=} {len(output_list)=} {output_list[0].shape=}"
 
-                for logits in logits_list:
-                    assert logits.shape == logits_list[0].shape
-                    b = logits.shape[0]
-                    cpu_slice = self.logits_cpu_buffer[offset:offset + b, :seq_length_shard]
-                    cpu_slice.copy_(logits, non_blocking=True)
-                    offset += b
+                if not return_logits:
+                    for hidden_states in output_list:
+                        outputs.extend(hidden_states.unbind(0))
+                else:
+                    for output in output_list:
+                        assert output.shape == output_list[0].shape
+                        b = output.shape[0]
+                        cpu_slice = self.logits_cpu_buffer[offset:offset + b, :seq_length_shard]
+                        cpu_slice.copy_(output, non_blocking=True)
+                        offset += b
             else:
-                assert len(logits_list) == 0
+                assert len(output_list) == 0
 
         if mpu.is_pipeline_last_stage():
-            torch.cuda.synchronize()
-            logits = [
-                lg.squeeze(0) for i, lg in
-                enumerate(self.logits_cpu_buffer[:, :seq_length_shard, :].chunk(total_samples))
-            ]
+            if return_logits:
+                torch.cuda.synchronize()
+                outputs = [
+                    lg.squeeze(0) for i, lg in
+                    enumerate(self.logits_cpu_buffer[:, :seq_length_shard, :].chunk(total_samples))
+                ]
 
             assert len(
-                logits
-            ) == total_samples, f"Expected {total_samples} logits but got {len(logits)}"
+                outputs
+            ) == total_samples, f"Expected {total_samples} outputs but got {len(outputs)}"
         clear_memory()
-        return logits
+        return outputs
 
     @torch.no_grad()
     def _compute_values(self, model, batches_list: List[Dict[str, Any]], batch_log_str: str):
@@ -2086,9 +3879,9 @@ class ForwardStepMixin(RouterReplayMixin):
         batch_iter = get_iterator_k_split_list(batches_list, num_microbatches)
         fwd_bwd_function = get_forward_backward_func()
         values_list = fwd_bwd_function(
-            forward_step_func=self.get_logits_output_only_func(
+            forward_step_func=self.get_logits_or_hidden_state_only_func(
                 seq_length, inference_only=True
-            ),  # reuse get_logits_output_only_func
+            ),  # reuse get_logits_or_hidden_state_only_func
             data_iterator=batch_iter,
             model=model,
             num_microbatches=num_microbatches,
@@ -2098,9 +3891,12 @@ class ForwardStepMixin(RouterReplayMixin):
             collect_non_loss_data=True,
             decoder_seq_length=seq_length,
         )
+        values = torch.cat(values_list).squeeze(-1) if len(values_list) > 0 else None
+        if values is not None and mpu.get_context_parallel_world_size() > 1:
+            values = all_gather_from_context_parallel_region(values)
+
         # [bs, seq_len - 1]
-        values = torch.cat(values_list).squeeze(-1
-                                               )[:, :-1].clone() if len(values_list) > 0 else None
+        values = values[:, :-1].clone() if values is not None else None
 
         # Broadcast it from last PP stage to everything else.
         values = BroadcastUtils.broadcast_2d_tensor_within_pp(values)
@@ -2130,7 +3926,7 @@ class ForwardStepMixin(RouterReplayMixin):
             if not self.policy_config.ppo_pack_seq:
                 values = model(**fwd_kwargs)
             else:
-                values = gptmodel_pack_foward(unwrapped_model, batch, fwd_kwargs)
+                values = gptmodel_pack_foward(unwrapped_model, batch, fwd_kwargs, self.config)
 
             if isinstance(values, tuple):
                 values = values[0]
@@ -2138,8 +3934,12 @@ class ForwardStepMixin(RouterReplayMixin):
 
             def loss_func(values):
                 # [bs, seq_len - 1]
-                values = values.squeeze(dim=-1)[:, :-1]
-                fn = get_policy_loss_fn("ppo_value_loss")
+                values = values.squeeze(dim=-1)
+                if mpu.get_context_parallel_world_size(
+                ) > 1 and not self.policy_config.ppo_pack_seq:
+                    values = all_gather_from_context_parallel_region(values)
+                values = values[:, :-1]
+                fn = self._resolve_mcore_value_loss()
                 old_values = batch["values"]
                 returns = batch["returns"]
                 mask = batch["mask"]
@@ -2287,16 +4087,24 @@ class ForwardStepMixin(RouterReplayMixin):
                 total_loss_dict=total_loss_dict,
             )
 
-            #TODO(hessianliu): collect data in log_moe_overload_factor
-            """
-            if getattr(mcore_config, 'log_moe_overload_factor', False):
-                overload_log_string = get_moe_overload_factor_tracker().report(
-                    iteration=iteration,
-                    writer=None,
+            if getattr(
+                mcore_config, 'log_moe_overload_factor', False
+            ) and get_moe_overload_factor_tracker is not None:
+
+                class _CaptureWriter:
+                    def add_scalar(self, name, value, iteration):
+                        t = torch.tensor(value, dtype=torch.float32)
+                        if name in total_loss_dict:
+                            total_loss_dict[name] += t
+                        else:
+                            total_loss_dict[name] = t
+
+                get_moe_overload_factor_tracker().report(
+                    iteration=None,
+                    writer=_CaptureWriter(),
                     wandb_writer=None,
                     per_layer_logging=mcore_config.moe_per_layer_logging,
                 )
-            """
 
         # 2、 collect MTP metrics.
         if mcore_config.mtp_num_layers is not None and MTPLossLoggingHelper is not None:
@@ -2317,3 +4125,276 @@ class ForwardStepMixin(RouterReplayMixin):
             )
         total_loss_dict = {k: v.cpu() for k, v in total_loss_dict.items()}
         return total_loss_dict
+
+    @torch.no_grad()
+    def _embedding_forward_only(
+        self, batch: List[Dict[str, Any]], num_microbatches: int, step: int
+    ):
+        """Default finetune forward-backward: uniform seq_length for all microbatches."""
+        assert isinstance(self.config, (EmbeddingConfig, EmbeddingOffPolicyDistillConfig))
+
+        self._gradcache_rng_states = []
+        training_config = self.config.training
+        dp_size = mpu.get_data_parallel_world_size()
+        # DPO expands each preference pair to [chosen, rejected] before this
+        # function, so its effective sample count and microbatch size are doubled.
+        gbs_factor = 2 if isinstance(self.config, DpoConfig) else 1
+        if training_config.check_gbs_consistency and not self.dist_config.dynamic_context_parallel:
+            assert training_config.train_gbs * gbs_factor == len(
+                batch
+            ) * dp_size, f"{training_config.train_gbs=} {len(batch)=} {dp_size=}"
+
+        max_seq_length = max([e['tokens'].shape[-1] for e in batch])
+
+        dynamic_mbs = 1
+        if training_config.use_dynamic_mbs:
+            dynamic_mbs = self._calc_dynamic_mbs(len(batch), max_seq_length)
+            num_microbatches = len(batch) // dynamic_mbs
+
+        data_iter = get_iterator_k_split_list(batch, num_microbatches)
+        pipeline_micro_batch_size = divide(len(batch), num_microbatches)
+        expected_micro_batch_size = (
+            dynamic_mbs if training_config.use_dynamic_mbs else self.training_config.train_mbs *
+            gbs_factor
+        )
+        forward_step_func = self._embedding_forward_func(max_seq_length)
+        fwd_bwd_function = get_forward_backward_func()
+        metrics_micro_batch = fwd_bwd_function(
+            forward_step_func=forward_step_func,
+            data_iterator=data_iter,
+            model=self.model,
+            num_microbatches=num_microbatches,
+            forward_only=True,
+            seq_length=max_seq_length,
+            decoder_seq_length=max_seq_length,
+            micro_batch_size=pipeline_micro_batch_size,
+        )
+
+        return metrics_micro_batch
+
+    def extract_embs(self, model_output, batch):
+        hidden_states = model_output['hidden_states']
+        output_layer = model_output['output_layer']
+        if output_layer is not None and getattr(output_layer, "sequence_parallel", False):
+            hidden_states = tensor_parallel.gather_from_sequence_parallel_region(
+                hidden_states, tensor_parallel_output_grad=False
+            )
+        elif output_layer is not None:
+            tp_group = getattr(output_layer, "tp_group", None)
+            if tp_group is not None and torch.distributed.get_world_size(tp_group) > 1:
+                assert not hidden_states.requires_grad, (
+                    "tensor_model_parallel_size > 1 且 sequence_parallel=False 时, "
+                    "hidden_states 在各 tp rank 间是复制而不是切分的, 但反向不会自动 "
+                    "all-reduce d_hidden, 直接用会导致梯度错误。请开启 sequence_parallel "
+                    "(通常和 tp>1 一起自动启用), 或改用其它方式处理。"
+                )
+
+        # [seqlen, batch, hidden] -> [batch, seqlen, hidden]
+        last_hidden_state = hidden_states.transpose(0, 1).contiguous()
+        if "eos_positions" in batch and batch["eos_positions"] is not None:
+            eos_positions = batch["eos_positions"].to(device=last_hidden_state.device)
+            assert last_hidden_state.size(0) == 1, (
+                f"packed THD expects batch dim 1, got {last_hidden_state.shape}"
+            )
+            return last_hidden_state[0, eos_positions]
+
+        attention_mask = batch["attention_mask"]  # (batch_size, seq_len)
+        eos_positions = attention_mask.sum(dim=1) - 1
+        batch_indices = torch.arange(last_hidden_state.size(0), device=last_hidden_state.device)
+        return last_hidden_state[batch_indices, eos_positions]
+
+    @torch.no_grad()
+    def _embedding_forward_func(
+        self,
+        seq_length: int,
+        microbatch_loss_reweight: Optional[float] = None,
+    ):
+        def fwd_output_and_loss_func(seq_length, microbatch_loss_reweight, data_iterator, model):
+            batches: List[Dict[str, Any]] = next(data_iterator)
+            unwrapped_model = unwrap_model(model)
+
+            if self.dist_config.dynamic_context_parallel:
+                prepare_data_func = self.prepare_data.sft_train_with_dynamic_cp
+            else:
+                prepare_data_func = self.prepare_data.sft_train
+            batch, fwd_kwargs = prepare_data_func(
+                batches,
+                seq_length,
+                self.tokenizer.pad_token_id,
+                comput_attn_mask=self.training_config.comput_attn_mask,
+                pad_with_random_token=self.config.training.moe_pad_with_random_tokens,
+                input_teacher_hidden_states=getattr(
+                    self.config.training, "enable_teacher_kl_loss", False
+                ),
+                vocab_size=self.vocab_size,
+            )
+
+            fp32_output = not self.training_config.return_hidden_states_for_ce
+            self._gradcache_rng_states.append(_get_all_rng_states())
+            if not self.policy_config.ppo_pack_seq:
+                model_output = model(**fwd_kwargs, fp32_output=fp32_output)
+            else:
+                assert not self.training_config.return_hidden_states_for_ce, "暂不支持"
+                model_output = gptmodel_pack_foward(unwrapped_model, batch, fwd_kwargs, self.config)
+            if isinstance(model_output, tuple):
+                model_output = model_output[0]
+            if self.training_config.return_hidden_states_for_ce and mpu.is_pipeline_last_stage():
+                assert isinstance(model_output, dict)
+                assert model_output["hidden_states"].dtype == torch.bfloat16
+                embedding = self.extract_embs(model_output, batch)
+                model_output = dict(
+                    embedding=embedding,
+                    is_source=batch.get('is_source'),
+                    relevant_score=batch.get('relevant_score'),
+                    teacher_scores=batch.get('teacher_scores'),
+                )
+            else:
+                assert isinstance(model_output, torch.Tensor)
+
+            return model_output, None
+
+        return partial(fwd_output_and_loss_func, seq_length, microbatch_loss_reweight)
+
+
+class MetricMixin:
+    def reduce_optimizer_stats_across_model_parallel_group(
+        self,
+        update_successful: bool,
+        grad_norm: Optional[float],
+        num_zeros_in_grad: Optional[float],
+        post_clip_grad_norm: Optional[float],
+    ) -> Tuple[bool, Optional[float], Optional[float], Optional[float]]:
+        """One Gloo MP all-gather for optimizer/logging stats, then AND / MAX.
+
+        Payload keeps original types:
+        ``[bool, Optional[float], Optional[float], Optional[float]]``.
+        """
+        mp_group = get_model_parallel_group_gloo()
+        local = [update_successful, grad_norm, num_zeros_in_grad, post_clip_grad_norm]
+        gathered: List[Optional[list]] = [None] * dist.get_world_size(group=mp_group)
+        dist.all_gather_object(gathered, local, group=mp_group)
+
+        cols = list(zip(*gathered))
+        update_successful = all(cols[0])
+
+        def _max_or_none(vals) -> Optional[float]:
+            present = [v for v in vals if v is not None]
+            return max(present) if present else None
+
+        return (
+            update_successful,
+            _max_or_none(cols[1]),
+            _max_or_none(cols[2]),
+            _max_or_none(cols[3]),
+        )
+
+    def reduce_metrics_across_data_parallel_group(self, metrics: Dict[str, Any]):
+        """Gloo DP all-gather 后按 key 规约成可上报的标量。
+
+        应在 actor 热路径**最后**调用（timers / MFU 等都加完之后）。
+        调用后新增到 ``metrics`` 的字段是当前 rank 的本地值，不会参与规约。
+
+        规约规则（先把各 DP rank 的同名 value 拼成 list，再按 key 规约）：
+        _check_metric 检查 val 的合法性，要求 val 内元素属性要一致
+        **key 是禁止与 "dump/" 开头的**
+
+        - 全是 ``None`` → ``None``（文本日志会跳过）
+        - tensor 且 shape 为 ``[*, 2]``（``[sum, count]``）→
+          ``sum(sums) / max(sum(counts), 1)``（token 加权均值）
+        - 其它 tensor → stack 后 ``tolist``，再走下面的后缀规则
+        - key 以 ``_max`` 结尾 → ``max``
+        - key 以 ``_min`` 结尾 → ``min``
+        - key 以 ``_sum`` 结尾 → ``sum``
+        - 其它 → ``mean``
+        """
+        def _to_cpu(val: Any) -> Any:
+            if isinstance(val, torch.Tensor):
+                return val.detach().cpu()
+            if isinstance(val, list):
+                return [_to_cpu(v) for v in val]
+            return val
+
+        def _reduce_metrics(key: str, val: List[Any]) -> Optional[float]:
+            if val[0] is None:
+                return None
+
+            if isinstance(val[0], torch.Tensor):
+                val = torch.stack(val)
+                # token-weighted: list of [sum, count] → shape [num_ranks, 2]
+                if val.dim() == 2 and val.shape[1] == 2:
+                    val = val.sum(dim=0)
+                    return (val[0] / val[1].clamp(min=1)).item()
+                # stack of 0-D scalars → 1-D; fall through to suffix reduce
+                assert val.dim(
+                ) == 1, f"unsupported tensor metric shape for {key=}: {tuple(stacked.shape)}; only 0-D scalars or [*, 2] (sum, count) are allowed"
+                val = val.tolist()
+
+            if key.endswith('_max'):
+                return np.max(val)
+            elif key.endswith('_min'):
+                return np.min(val)
+            elif key.endswith('_sum'):
+                return np.sum(val)
+
+            return np.mean(val)
+
+        def _check_metric(val: list[Any]) -> bool:
+            """Validate a merged metric value list before reduce.
+
+            Rules:
+            - ``val`` is a non-empty list
+            - every element is ``int``/``float``, or every element is ``Tensor``
+              (no mixing)
+            - tensors are CPU-only, share the same ``shape`` and ``dtype``
+            - each tensor has dim 0 or 1 so ``torch.stack(val).dim()`` is 1 or 2
+            """
+            if not isinstance(val, list) or len(val) == 0:
+                return False
+
+            first = val[0]
+            if first is None:
+                return all(v is None for v in val)
+
+            if isinstance(first, torch.Tensor):
+                if first.is_cuda or first.dim() not in (0, 1):
+                    return False
+                if first.dim() == 1 and tuple(first.shape) != (2, ):
+                    return False
+                ref_shape = tuple(first.shape)
+                ref_dtype = first.dtype
+                for v in val:
+                    if not isinstance(v, torch.Tensor):
+                        return False
+                    if (
+                        v.is_cuda or v.dim() not in (0, 1) or tuple(v.shape) != ref_shape or
+                        v.dtype != ref_dtype
+                    ):
+                        return False
+                return True
+
+            if isinstance(first, (int, float)):
+                return all(isinstance(v, (int, float)) for v in val)
+
+            return False
+
+        dp_group = mpu.get_data_parallel_group_gloo()
+        local = {key: _to_cpu(val) for key, val in metrics.items()}
+
+        gathered: List[Optional[Dict[str, Any]]] = [None] * dist.get_world_size(group=dp_group)
+        dist.all_gather_object(gathered, local, group=dp_group)
+
+        merged: Dict[str, list] = {}
+        for rank_metrics in gathered:
+            assert rank_metrics is not None
+            for key, val in rank_metrics.items():
+                if not isinstance(val, list):
+                    val = [val]
+                merged.setdefault(key, []).extend(val)
+
+        reduce_metrics = {}
+        for key, val in merged.items():
+            assert _check_metric(val), f"invalid metric values for {key=}: {val=}"
+            reduce_metrics[key] = _reduce_metrics(key, val)
+        # NOTE(guanyouhe): 理论上这里要向所有的 rank 广播 bast-rank 的 reduce_metrics
+        # 但打印与上报什么的都用 last-rank，所以这里不广播了
+        return reduce_metrics

@@ -147,6 +147,7 @@ class GrpoSamplerActor(BaseActor, TokenizerMixin):
             load_format=load_format,
             log_level='info',
             allow_auto_truncate=infer_engine_config.allow_auto_truncate,
+            enable_weights_cpu_backup=infer_engine_config.enable_weights_cpu_backup,
             enable_custom_logit_processor=False,
             attention_backend=config.infer_result.attention_backend
             if hasattr(config, 'infer_result') else infer_engine_config.attention_backend,
@@ -158,20 +159,24 @@ class GrpoSamplerActor(BaseActor, TokenizerMixin):
             sgl_mamba_full_memory_ratio=infer_engine_config.sgl_mamba_full_memory_ratio,
             sgl_mamba_scheduler_strategy=infer_engine_config.sgl_mamba_scheduler_strategy,
             sgl_enable_spec_v2=infer_engine_config.sgl_enable_spec_v2,
+            return_original_logprob=(
+                config.ppo.use_original_logprob if hasattr(config, "ppo") else False
+            ),
+            model_override_args=infer_engine_config.model_override_args,
             enable_return_routed_experts=config.training.moe_router_replay
             if hasattr(config, 'training') else False,
             apply_deterministic_mode=getattr(config.training, "apply_deterministic_mode", False),
             placement_type=config.placement_type,
             pg_bundle_indices=pg_bundle_indices,
             base_gpu_id=base_gpu_id,
-            enable_mtp=(
-                self.config.training.enable_mtp and
-                getattr(self.config.training, "online_mtp_sft", False)
-            ),
+            enable_mtp=self.config.training.enable_mtp_rollout,
+            seed=infer_engine_config.engine_seed,
+            model_arch=self.model_arch,
             **extra_infer_engine_config,
         )
         self.build_tokenizer()
         self.tokenizer = self.sampler_tokenizers[idx]
+        self.post_process_tokenizer_template(self.tokenizer, self.model_arch)
         self.load_hf_config()
         self.post_init(self.idx)
 
@@ -291,7 +296,7 @@ class GrpoSamplerActor(BaseActor, TokenizerMixin):
         return {"ret": ret}
 
     async def finalize_weights_update(self, req_dict=None):
-        """Run ``process_weights_after_loading`` once per full weight update.
+        """Finalize one full checkpoint-format weight update on every worker.
 
         Transport-agnostic finalize -- serves both the bucketed-IPC and
         NCCL-distributed paths; the trainer calls this exactly once after
@@ -301,6 +306,17 @@ class GrpoSamplerActor(BaseActor, TokenizerMixin):
             return {"ret": True}
         with perf_time("finalize_weight_update", rank=0):
             await self.infer_engine.finalize_weights_update()
+        return {"ret": True}
+
+    async def start_weights_update(self, req_dict=None):
+        """Prepare vLLM workers to receive checkpoint-format weights.
+
+        Must be called once before the first bucket of a multi-bucket update.
+        """
+        if not self._is_master_node:
+            return {"ret": True}
+        with perf_time("start_weight_update", rank=0):
+            await self.infer_engine.start_weights_update()
         return {"ret": True}
 
     def get_gpu_uuids(self):
@@ -326,6 +342,28 @@ class GrpoSamplerActor(BaseActor, TokenizerMixin):
             return {"ret": True}
         await self.infer_engine.flush_cache()
         log("sampler flush_cache done", rank=0)
+        return {"ret": True}
+
+    async def abort_all_requests(self, req_dict):
+        """Abort every in-flight generation request on this sampler."""
+        if not self._is_master_node:
+            return {"ret": True}
+        await self.infer_engine.abort_all_requests()
+        log("sampler abort_all_requests done", rank=0)
+        return {"ret": True}
+
+    async def release_kv_cache_for_weight_update(self, req_dict=None):
+        if not self._is_master_node:
+            return {"ret": True}
+        with perf_time("release_kv_cache_for_weight_update", rank=0):
+            await self.infer_engine.release_kv_cache_for_weight_update()
+        return {"ret": True}
+
+    async def resume_kv_cache_after_weight_update(self, req_dict=None):
+        if not self._is_master_node:
+            return {"ret": True}
+        with perf_time("resume_kv_cache_after_weight_update", rank=0):
+            await self.infer_engine.resume_kv_cache_after_weight_update()
         return {"ret": True}
 
     async def get_load(self, req_dict: Dict[str, Any] = None) -> Dict[str, Any]:
@@ -358,6 +396,7 @@ class GrpoSamplerActor(BaseActor, TokenizerMixin):
             return {"ret": True}
         batched_data: Dict[str, List[Any]] = req_dict["batched_data"]
         repeat_n = req_dict["sampling_repeat"]
+        is_eval = bool(req_dict.get("is_eval", False))
         if hasattr(self.config, 'training'):
             rollout_mbs = self.config.training.rollout_mbs
             for k, v in batched_data.items():
@@ -371,8 +410,13 @@ class GrpoSamplerActor(BaseActor, TokenizerMixin):
             idx=self.idx,
             tokenizer=self.tokenizer,
             batched_data=batched_data,
-            sampling_repeat_n=repeat_n
+            sampling_repeat_n=repeat_n,
         )
+        gen_params = inspect.signature(self.generate_func).parameters
+        if "is_eval" in gen_params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in gen_params.values()
+        ):
+            gen_fn_kwargs["is_eval"] = is_eval
         for k in self._extra_gen_args:
             if hasattr(self, k):
                 gen_fn_kwargs[k] = getattr(self, k)

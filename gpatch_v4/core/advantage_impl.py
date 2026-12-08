@@ -2,7 +2,7 @@
 # copyright (c) 2026 tencent inc. all rights reserved.
 # xiaotaoliu@tencent.com, nrwu@tencent.com
 
-from typing import Dict, List, cast
+from typing import Dict, List, Optional, cast
 
 import numpy as np
 import torch
@@ -40,6 +40,7 @@ def _calc_grpo_advantages_func(
     grpo_sampling_times=1,
     grpo_advantage_epsilon=1e-6,
     sample_mask: List[torch.Tensor] = None,
+    norm_adv_by_std_in_grpo: bool = True,
     **kwargs,
 ):
     """Compute GRPO group-normalized advantages from scalar rewards.
@@ -52,6 +53,9 @@ def _calc_grpo_advantages_func(
     grpo_advantage_epsilon : float, optional
     sample_mask : list of torch.Tensor, optional
         Per-sample validity mask (0 or 1). 0 means invalid, 1 means valid.
+    norm_adv_by_std_in_grpo : bool, optional
+        If True, divide by group std (original GRPO). If False, only center
+        by group mean (Dr.GRPO / verl ``norm_adv_by_std_in_grpo=False``).
 
     Returns
     """
@@ -85,7 +89,9 @@ def _calc_grpo_advantages_func(
         std_grouped_rewards = scores.view(-1, grpo_sampling_times).std(dim=1)
     mean_grouped_rewards = mean_grouped_rewards.repeat_interleave(grpo_sampling_times, dim=0)
     std_grouped_rewards = std_grouped_rewards.repeat_interleave(grpo_sampling_times, dim=0)
-    advantages = (scores - mean_grouped_rewards) / (std_grouped_rewards + grpo_advantage_epsilon)
+    advantages = scores - mean_grouped_rewards
+    if norm_adv_by_std_in_grpo:
+        advantages = advantages / (std_grouped_rewards + grpo_advantage_epsilon)
     return advantages
 
 
@@ -94,6 +100,7 @@ def calculate_grpo_advantages(
     mask: List[torch.Tensor],
     grpo_sampling_times=1,
     grpo_advantage_epsilon=1e-6,
+    norm_adv_by_std_in_grpo: bool = True,
     **kwargs,
 ):
     """Compute GRPO group-normalized advantages from scalar rewards.
@@ -104,6 +111,8 @@ def calculate_grpo_advantages(
     mask : list of torch.Tensor
     grpo_sampling_times : int, optional
     grpo_advantage_epsilon : float, optional
+    norm_adv_by_std_in_grpo : bool, optional
+        See ``_calc_grpo_advantages_func``.
 
     Returns
     -------
@@ -111,12 +120,90 @@ def calculate_grpo_advantages(
         ``(advantages, returns)``.
     """
     advantages = _calc_grpo_advantages_func(
-        rewards, mask, grpo_sampling_times, grpo_advantage_epsilon, **kwargs
+        rewards,
+        mask,
+        grpo_sampling_times,
+        grpo_advantage_epsilon,
+        norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+        **kwargs,
     )
     advantages_mask = []
     for advantage, m in zip(advantages.chunk(len(rewards)), mask):
         assert m.ndim == 1
         advantages_mask.append(advantage.tile([m.shape[-1]]) * m)
+
+    return advantages_mask, advantages_mask
+
+
+def calculate_identity_advantages(
+    rewards: List[torch.Tensor],
+    mask: List[torch.Tensor],
+):
+    """Identity advantage — raw reward tiled to each token position, no normalization.
+
+    Parameters
+    ----------
+    rewards : list of torch.Tensor
+        Scalar rewards, one per sample.
+    mask : list of torch.Tensor
+        Response mask per sample.
+
+    Returns
+    -------
+    tuple[list[torch.Tensor], list[torch.Tensor]]
+        ``(advantages, returns)``, both are raw reward tiled to token positions.
+    """
+    advantages_mask = []
+    for reward, m in zip(rewards, mask):
+        assert reward.numel() == 1
+        assert m.ndim == 1
+        adv = reward.sum().tile([m.shape[-1]]) * m
+        advantages_mask.append(adv)
+
+    return advantages_mask, advantages_mask
+
+
+def calculate_reinforce_advantages(
+    rewards: List[torch.Tensor],
+    mask: List[torch.Tensor],
+    gamma: float = 1.0,
+):
+    """Compute REINFORCE-style discounted return-to-go per token.
+
+    ``reward`` can be either:
+    - scalar ``(numel==1)``: assigned to the last valid token in ``mask``;
+    - per-token tensor with the same length as ``mask``.
+    """
+    gamma_v = float(gamma)
+    advantages_mask = []
+
+    for reward, m in zip(rewards, mask):
+        assert m.ndim == 1
+        token_rewards = torch.zeros_like(m, dtype=torch.float32)
+
+        if reward.numel() == 1:
+            # 如果 reward 是标量，则将 reward 分配给最后一个有效 token
+            valid_idx = torch.nonzero(m.bool(), as_tuple=False).view(-1)
+            if valid_idx.numel() > 0:
+                token_rewards[valid_idx[-1]] = reward.sum().to(torch.float32)
+        elif reward.numel() == m.numel():
+            # 如果 进来的 reward 是 token level 的，则直接赋值
+            token_rewards = reward.reshape_as(m).to(torch.float32)
+        else:
+            raise ValueError(
+                f"reinforce advantages expect scalar reward or len(mask) reward, "
+                f"got reward.numel={reward.numel()} and mask.numel={m.numel()}"
+            )
+
+        advantages = torch.zeros_like(token_rewards, dtype=torch.float32)
+        cumulative_reward = torch.zeros((), dtype=torch.float32, device=token_rewards.device)
+        for t in reversed(range(token_rewards.shape[-1])):
+            local_reward = token_rewards[t] if m[t].bool() else torch.zeros_like(cumulative_reward)
+            cumulative_reward = local_reward + gamma_v * cumulative_reward
+            if m[t].bool():
+                advantages[t] = cumulative_reward
+
+        advantages_mask.append(advantages * m.to(torch.float32))
 
     return advantages_mask, advantages_mask
 
@@ -334,22 +421,20 @@ def calculate_ppo_advantages_and_returns(
         ``(advantages, returns)``.
     """
     assert mask is not None
-    if mask is not None:
-        # need the masking here because our sentence might not span the entire sequence length
-        values = values * mask
-        rewards = rewards * mask
 
     last_gae_lam = 0
+    next_values = 0.0
     advantages = torch.zeros_like(rewards)
     max_seq_len = values.size(-1)
 
     for i in reversed(range(max_seq_len)):
-        if i == max_seq_len - 1:
-            next_values = 0.0  # Last element has next_value==0.0
-        else:
-            next_values = values[i + 1]  # Get value from next position.
         delta = rewards[i] + discount_factor * next_values - values[i]
-        last_gae_lam = delta + discount_factor * gae_lambda * last_gae_lam
+        last_gae_lam_ = delta + discount_factor * gae_lambda * last_gae_lam
+
+        # skip values and TD-error on observation tokens
+        m = mask[i]
+        next_values = values[i] * m + (1 - m) * next_values
+        last_gae_lam = last_gae_lam_ * m + (1 - m) * last_gae_lam
         advantages[i] = last_gae_lam
 
     if per_token_rewards is not None:
@@ -381,7 +466,7 @@ def discounted_future_sum_vectorized(x: np.ndarray, gamma: float) -> np.ndarray:
 
 
 def calculate_reverse_kl_advantages(
-    rewards: List[torch.Tensor],
+    rewards: Optional[List[torch.Tensor]],
     mask_lst: List[torch.Tensor],
     logprobs: List[torch.Tensor],
     teacher_logprobs: List[torch.Tensor],
@@ -412,7 +497,7 @@ def calculate_reverse_kl_advantages(
 
     #TODO：和 thinker 有点不一样的事算reward 的 advantage 没有除以方差
     # https://github.com/thinking-machines-lab/tinker-cookbook/blob/c1b3b6fe48dd9105f063e8e1cf0eb1ae036a7ad8/tinker_cookbook/rl/data_processing.py#L27
-    if rewards is not None:
+    if rewards is not None and sampling_repeat_n > 1:
         advantages, returns = calculate_grpo_advantages(
             rewards=rewards,
             mask=mask_lst,
@@ -423,14 +508,15 @@ def calculate_reverse_kl_advantages(
         advantages = [torch.zeros_like(logprobs[i]) for i in range(len(logprobs))]
         returns = [torch.zeros_like(logprobs[i]) for i in range(len(logprobs))]
 
-    # pad teacher_logprobs to match student_logprobs
-    student_len = logprobs[0].shape[-1]
+    # pad teacher_logprobs to match student_logprobs (per-sample for variable-length dyn_cp)
     for i in range(len(teacher_logprobs)):
-        assert teacher_logprobs[i].shape[
-            -1] <= student_len, f"{teacher_logprobs[i].shape[-1]=} > {student_len=}"
+        student_len_i = logprobs[i].shape[-1]
+        assert teacher_logprobs[i].shape[-1] <= student_len_i, (
+            f"{teacher_logprobs[i].shape[-1]=} > student_len={student_len_i} (sample {i})"
+        )
         teacher_logprobs[i] = torch.nn.functional.pad(
             teacher_logprobs[i],
-            (0, student_len - teacher_logprobs[i].shape[-1]),
+            (0, student_len_i - teacher_logprobs[i].shape[-1]),
             value=0,
         )
 
@@ -614,7 +700,7 @@ def calculate_g_opd_advantages(
     advantages = [(-kl) for kl in reverse_kl]
 
     # Optionally mix in GRPO reward-based advantages
-    if rewards is not None:
+    if rewards is not None and sampling_repeat_n > 1:
         reward_advantages, _ = calculate_grpo_advantages(
             rewards=rewards,
             mask=mask_lst,
@@ -641,7 +727,6 @@ def calculate_g_opd_advantages(
     return advantages, returns, metrics
 
 
-
 def calculate_topk_advantages(
     mask_lst: List[torch.Tensor],
     stu_topk_logprobs: List[torch.Tensor],
@@ -654,6 +739,7 @@ def calculate_topk_advantages(
     multi_teacher_topk_logprobs: Dict[str, List[torch.Tensor]] = None,
     teacher_types: List[str] = None,
     default_teacher_name: str = "default",
+    topk_valid_mask: List[torch.Tensor] = None,
 ):
     """Compute per-sample 3D top-K advantages for the OPD / G-OPD top-K logits path.
 
@@ -698,8 +784,8 @@ def calculate_topk_advantages(
 
     has_base = base_topk_logprobs is not None
     is_multi_teacher = (
-        multi_teacher_topk_logprobs is not None and teacher_types is not None
-        and len(multi_teacher_topk_logprobs) > 0
+        multi_teacher_topk_logprobs is not None and teacher_types is not None and
+        len(multi_teacher_topk_logprobs) > 0
     )
 
     all_teachers: Dict[str, List[torch.Tensor]] = {default_teacher_name: teacher_topk_logprobs}
@@ -707,9 +793,12 @@ def calculate_topk_advantages(
         all_teachers.update(multi_teacher_topk_logprobs)
 
     advantages_3d: List[torch.Tensor] = []
+    # softmax_weights: List[torch.Tensor] = []
     reverse_kl_token_sum = 0.0
     reverse_kl_per_sample_sum = 0.0
     mask_token_sum = 0.0
+    overlap_ratio_sum = 0.0
+    overlap_token_count = 0.0
     per_teacher_count: Dict[str, int] = {}
 
     for i in range(batch_size):
@@ -728,12 +817,25 @@ def calculate_topk_advantages(
         else:
             rkl = stu_lp - teacher_lp
 
-        # softmax_K renormalizes the student's mass over the K candidates so that
-        # tokens dominating the student's prediction contribute more weight.
-        w = torch.softmax(stu_lp, dim=-1)
+        # Renormalize student mass over valid K candidates.
+        # When topk_valid_mask is provided (intersection), only valid positions
+        # contribute; empty intersection → advantage=0.
+        if topk_valid_mask is not None:
+            v_mask = topk_valid_mask[i].to(stu_lp.device)
+            w = torch.softmax(stu_lp.masked_fill(~v_mask, float('-inf')), dim=-1)
+            w = torch.nan_to_num(w, nan=0.0)
+            rkl = rkl.masked_fill(~v_mask, 0.0)
+            # Accumulate overlap ratio: mean fraction of valid ids per token.
+            valid_positions = mask_1d.bool()
+            if valid_positions.any():
+                overlap_ratio_sum += v_mask[valid_positions].float().mean(dim=-1).sum().item()
+                overlap_token_count += valid_positions.sum().item()
+        else:
+            w = torch.softmax(stu_lp, dim=-1)
         adv = (-rkl) * w * mask_2d
 
         advantages_3d.append(adv)
+        # softmax_weights.append(w)
 
         # weighted-sum KL on the K dim → 1D per-token KL for metric stability
         masked_rkl_per_token = (rkl * w).sum(dim=-1) * mask_1d  # [S-1]
@@ -743,19 +845,18 @@ def calculate_topk_advantages(
         reverse_kl_per_sample_sum += token_sum / (mask_sum + 1e-12)
         mask_token_sum += mask_sum
 
-    if rewards is not None:
+    if rewards is not None and sampling_repeat_n > 1:
+        # (rionawang)TODO: 暂时先关掉topk path混合reward advantage，因为收敛可能不稳定
+        assert False, "not support topk path mix reward advantage"
         reward_advantages, _ = calculate_grpo_advantages(
             rewards=rewards,
             mask=mask_lst,
             grpo_sampling_times=sampling_repeat_n,
             grpo_advantage_epsilon=advantage_epsilon,
         )
-        # (rionawang)TODO: grpo_outcome_weight是否需要参数化, 类似OPD
-        topk = stu_topk_logprobs[0].shape[-1]
-        grpo_outcome_weight = 1.0 / topk
         advantages_3d = [
-            adv + grpo_outcome_weight * r_adv.to(torch.float32).unsqueeze(-1)
-            for adv, r_adv in safezip(advantages_3d, reward_advantages)
+            adv + r_adv.to(torch.float32).unsqueeze(-1) * w
+            for adv, r_adv, w in safezip(advantages_3d, reward_advantages, softmax_weights)
         ]
 
     metrics = {
@@ -763,6 +864,8 @@ def calculate_topk_advantages(
         "topk_teacher_kl": (reverse_kl_token_sum / (mask_token_sum + 1e-12)).item(),
         "g_opd_lambda": g_opd_lambda,
     }
+    if overlap_token_count > 0:
+        metrics["topk_overlap_ratio"] = overlap_ratio_sum / overlap_token_count
     if is_multi_teacher:
         for t_name, count in per_teacher_count.items():
             metrics[f"topk_teacher_count/{t_name}"] = count

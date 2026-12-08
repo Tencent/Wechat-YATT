@@ -1,6 +1,8 @@
 # coding=utf-8
 # copyright (c) 2025 tencent inc. all rights reserved.
 
+from enum import Enum
+
 # Model arch 这个字段从 transformers 内获取，避免不规范的写法，例如 "qwen3moe" "qwen2p5vl" "qwen25vl"
 # https://github.com/huggingface/transformers/tree/main/src/transformers/models
 #
@@ -40,10 +42,12 @@ class MODEL_ARCH:
     QWEN3_OMNI_MOE = 'qwen3_omni_moe'
     WELM_MOE = 'welm_moe'
     WELMV4_MOE = 'welmv4_moe'
+    WELM_OMNI_V4_5 = 'welm_omni_v4_5'
     QWEN2_MOE = 'qwen2_moe'
     QWEN2_VL = 'qwen2_vl'
     DEEPSEEK_V3 = 'deepseek_v3'
     DEEPSEEK_V4 = 'deepseek_v4'
+    QWEN4_EXP = 'qwen4_exp'  # Qwen3.8-Flash-Next
     MISTRAL = 'mistral'
     GEMMA3_TEXT = 'gemma3_text'
     GEMMA4 = 'gemma4'
@@ -57,6 +61,10 @@ class MODEL_ARCH:
     QWEN3_5_MOE_WEMM = 'qwen3_5_moe_wemm'
     QWEN3_VL_WEMM = 'qwen3_vl_wemm'
     WEMM3_EMBEDDING = 'wemm3_embedding'
+    WEMM3_5_EMBEDDING = 'wemm3_5_embedding'
+    WEMM3_5_MOE_EMBEDDING = 'wemm3_5_moe_embedding'
+    WEMM3_5_VIDEO_EMBEDDING = 'wemm3_5_video_embedding'
+    WEMM3_5_MOE_VIDEO_EMBEDDING = 'wemm3_5_moe_video_embedding'
 
     # diffusion
     STABLE_DIFFUSION_V1_5 = 'stable_diffusion_v1_5'  # https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5
@@ -68,3 +76,10 @@ class MODEL_ARCH:
     QWEN_IMAGE_EDIT = 'qwen_image_edit'
     # vae
     # 暂无特殊规则
+
+
+class PrepareDataRole(str, Enum):
+    """Which model ``PrepareDataForward`` is preparing data for."""
+
+    POLICY = "policy"
+    TEACHER = "teacher"

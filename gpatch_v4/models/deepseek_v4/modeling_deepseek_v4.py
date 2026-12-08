@@ -24,27 +24,19 @@ from transformers.modeling_outputs import (
     MoeCausalLMOutputWithPast,
     MoeModelOutputWithPast,
 )
-from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
+from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs, auto_docstring, can_return_tuple
-from transformers.utils.generic import merge_with_config_defaults
+from transformers.utils.generic import maybe_autocast, merge_with_config_defaults
 from transformers.utils.output_capturing import OutputRecorder, capture_outputs
+from typing_extensions import override
 
 try:
     from transformers.models.deepseek_v4.configuration_deepseek_v4 import (
         DeepseekV4Config,
     )
     from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
-        DeepseekV4GroupedLinear,
-        DeepseekV4HashRouter,
-        DeepseekV4HyperConnection,
-        DeepseekV4HyperHead,
-        DeepseekV4MLP,
-        DeepseekV4RMSNorm,
-        DeepseekV4RotaryEmbedding,
-        DeepseekV4UnweightedRMSNorm,
-        apply_rotary_pos_emb,
         eager_attention_forward,
         load_balancing_loss_func,
     )
@@ -53,23 +45,63 @@ except ImportError as exc:
         "无法导入 Deepseek-V4 依赖（transformers.models.deepseek_v4.*）。依赖 transformers==5.8.1, 不是使用 dsv4 的话可以忽略"
     )
     DeepseekV4Config = None
-    DeepseekV4CSACache = None
-    DeepseekV4GroupedLinear = None
-    DeepseekV4HCACache = None
-    DeepseekV4HashRouter = None
-    DeepseekV4HyperConnection = None
-    DeepseekV4HyperHead = None
-    DeepseekV4MLP = None
-    DeepseekV4RMSNorm = None
-    DeepseekV4RotaryEmbedding = None
-    DeepseekV4UnweightedRMSNorm = None
+    eager_attention_forward = None
+    load_balancing_loss_func = None
 
+
+from einops import rearrange
 
 from gpatch_v4.models.hp_module import HpModule
 
 from .a2a import all_to_all_uneven
-from .cp import build_cp_causal_mask, compressor_cp_ag, compressor_cp_ring, swa_ring_kv
+from .cp import (
+    build_cp_causal_mask,
+    compressor_cp_ag,
+    compressor_cp_ring,
+    indexer_zigzag_all_to_all,
+    swa_ring_kv,
+)
+from .deepep_a2a import fused_combine, fused_dispatch
+from .kernel.hadamard_transform import rotate_activation
+from .kernel.tilelang_indexer_fwd import (
+    batched_indexer_fwd,
+    make_causal_cu_ks_and_cu_ke_for_bshd,
+)
+from .kernel.tilelang_sparse_mla import sparse_attn_tilelang
+
+try:
+    from gpatch_v4.kernel.quantize.qat import (
+        fp4_simulate_qat,
+        fp8_qat_linear,
+        fp8_simulate_qat,
+        fp8_simulate_qat_128x128,
+    )
+except ImportError:
+    fp4_simulate_qat = None
+    fp8_qat_linear = None
+    fp8_simulate_qat = None
+    fp8_simulate_qat_128x128 = None
+try:
+    from tile_kernels.quant import per_token_cast
+except ImportError:
+    per_token_cast = None
+from gpatch_v4.utils.torch_compile import compile_dynamic_dims
+
+from .fp8 import MyTeGroupedLinearFp8
 from .thd import PackedSeqParams
+
+
+@compile_dynamic_dims(dynamic_dims={"output": 1, "residual": 1, "post": 1, "comb": 1}, fullgraph=True)
+def hc_post(
+    output: torch.Tensor,
+    residual: torch.Tensor,
+    post: torch.Tensor,
+    comb: torch.Tensor,
+) -> torch.Tensor:
+    mixed = post.unsqueeze(-1) * output.float().unsqueeze(-2) + torch.matmul(
+        comb.transpose(-1, -2), residual.float()
+    )
+    return mixed.to(residual.dtype)
 
 
 class _Fp32ParamHolder(nn.Module):
@@ -99,6 +131,164 @@ class _Fp32ParamHolder(nn.Module):
         return self.weight + 0.  # don't trust AI
 
 
+class DeepseekV4RMSNorm(nn.Module):
+    def __init__(self, hidden_size, eps: float = 1e-6) -> None:
+        """
+        DeepseekV4RMSNorm is equivalent to T5LayerNorm
+        """
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(hidden_size))
+        self.variance_epsilon = eps
+
+    @compile_dynamic_dims(dynamic_dims={"hidden_states": 1}, fullgraph=True)
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
+        return (self.weight * hidden_states).to(input_dtype)
+
+    def extra_repr(self):
+        return f"{tuple(self.weight.shape)}, eps={self.variance_epsilon}"
+
+
+class DeepseekV4UnweightedRMSNorm(nn.Module):
+    def __init__(self, eps: float = 1.0e-6):
+        super().__init__()
+        self.eps = eps
+
+    @compile_dynamic_dims(dynamic_dims={"x": 1}, fullgraph=True)
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        input_dtype = x.dtype
+        x = x.float()
+        return (x * torch.rsqrt(x.square().mean(-1, keepdim=True) + self.eps)).to(input_dtype)
+
+
+class DeepseekV4RotaryEmbedding(nn.Module):
+    """
+    Multi-layer-type rotary embedding (Laguna pattern: partial rotary on top of
+    Gemma3's per-layer-type buffers), specialised for V4's *interleaved* RoPE.
+    Interleaved RoPE: one `θ_i` per pair (`rope_head_dim // 2` entries),
+    DIFF no end-to-end duplication. Same shape as `inv_freq @ position_ids`.
+
+    V4 deliberately decouples its architecture `layer_types`
+    (`sliding_attention` / `compressed_sparse_attention` /
+    `heavily_compressed_attention`) from its rope-type labels (`main` /
+    `compress`) — the latter live as keys in `config.rope_parameters` and
+    only differ in their `rope_theta` base. So this override replaces
+    Laguna's `set(config.layer_types)` iteration with `rope_parameters.keys()`
+    when building the per-type inv_freq buffers.
+    """
+
+    inv_freq: torch.Tensor  # fix linting for `register_buffer`
+
+    def __init__(self, config: DeepseekV4Config):
+        super().__init__()
+        self.max_seq_len_cached = config.max_position_embeddings
+        self.original_max_seq_len = config.max_position_embeddings
+        self.config = config
+        # Only the nested per-rope-type sub-dicts are real layer types — the top-level
+        # `rope_type` key that ``convert_rope_params_to_dict`` may leave on
+        # ``config.rope_parameters`` is a flat-shape leftover, not a layer.
+        self.layer_types = [k for k, v in config.rope_parameters.items() if isinstance(v, dict)]
+        self.rope_type = {}
+        for layer_type in self.layer_types:
+            rope_params = config.rope_parameters[layer_type]
+            self.rope_type[layer_type] = rope_params["rope_type"]
+            rope_init_fn = self.compute_default_rope_parameters
+            if self.rope_type[layer_type] != "default":
+                rope_init_fn = ROPE_INIT_FUNCTIONS[self.rope_type[layer_type]]
+            inv_freq, attention_scaling = rope_init_fn(config, layer_type=layer_type)
+            self.register_buffer(f"{layer_type}_inv_freq", inv_freq, persistent=False)
+            self.register_buffer(f"{layer_type}_original_inv_freq", inv_freq.clone(), persistent=False)
+            setattr(self, f"{layer_type}_attention_scaling", attention_scaling)
+
+    @staticmethod
+    def compute_default_rope_parameters(
+        config: "DeepseekV4Config | None" = None,
+        device: Optional["torch.device"] = None,
+        seq_len: int | None = None,
+        layer_type: str | None = None,
+    ) -> tuple["torch.Tensor", float]:
+        """
+        Computes the inverse frequencies according to the original RoPE implementation
+        Args:
+            config ([`~transformers.PreTrainedConfig`]):
+                The model configuration.
+            device (`torch.device`):
+                The device to use for initialization of the inverse frequencies.
+            seq_len (`int`, *optional*):
+                The current sequence length. Unused for this type of RoPE.
+            layer_type (`str`, *optional*):
+                The current layer type if the model has different RoPE parameters per type.
+                Should not be used unless `config.layer_types is not None`
+        Returns:
+            Tuple of (`torch.Tensor`, `float`), containing the inverse frequencies for the RoPE embeddings and the
+            post-processing scaling factor applied to the computed cos/sin (unused in this type of RoPE).
+        """
+        base = config.rope_parameters[layer_type]["rope_theta"]
+        # key difference to gemma3: partial rope
+        partial_rotary_factor = config.rope_parameters[layer_type].get("partial_rotary_factor", 1.0)
+        head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
+        dim = int(head_dim * partial_rotary_factor)
+
+        attention_factor = 1.0  # Unused in this type of RoPE
+
+        # Compute the inverse frequencies
+        inv_freq = 1.0 / (
+            base ** (torch.arange(0, dim, 2, dtype=torch.int64).to(device=device, dtype=torch.float) / dim)
+        )
+        return inv_freq, attention_factor
+
+    @torch.no_grad()
+    @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
+    @compile_dynamic_dims(dynamic_dims={"x": 1, "position_ids": 1}, fullgraph=True)
+    def forward(self, x, position_ids, layer_type=None):
+        # Key difference vs Laguna's forward: no `torch.cat([freqs, freqs], dim=-1)`
+        # duplication. V4's interleaved RoPE pairs consecutive channels, so we only need
+        # `rope_head_dim // 2` unique θ entries — the `apply_rotary_pos_emb` helper does
+        # the `repeat_interleave(2)` next to the rotation math, where the link between
+        # the doubled dim and `rotate_half` is local and obvious.
+        inv_freq = getattr(self, f"{layer_type}_inv_freq")
+        attention_scaling = getattr(self, f"{layer_type}_attention_scaling")
+        inv_freq_expanded = inv_freq[None, :, None].float().expand(position_ids.shape[0], -1, 1).to(x.device)
+        position_ids_expanded = position_ids[:, None, :].float()
+        device_type = x.device.type if isinstance(x.device.type, str) and x.device.type != "mps" else "cpu"
+        with maybe_autocast(device_type=device_type, enabled=False):
+            freqs = (inv_freq_expanded.float() @ position_ids_expanded.float()).transpose(1, 2)
+            cos = freqs.cos() * attention_scaling
+            sin = freqs.sin() * attention_scaling
+        return cos, sin
+
+
+def rotate_half(x):
+    """Rotates half the hidden dims of the input."""
+    x1 = x[..., 0::2]
+    x2 = x[..., 1::2]
+    return torch.stack((-x2, x1), dim=-1).flatten(-2)
+
+
+@compile_dynamic_dims(dynamic_dims={"x": 2, "cos": 1, "sin": 1}, fullgraph=True)
+def apply_rotary_pos_emb(
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, unsqueeze_dim: int = 1
+) -> torch.Tensor:
+    """V4 interleaved RoPE applied to the *trailing* rope slice of `x`.
+
+    `cos` / `sin` come in half-sized (one entry per interleaved pair, from
+    `DeepseekV4RotaryEmbedding`); we expand them to the full rope dim with
+    `repeat_interleave`, then rotate the last `2 * cos.shape[-1]` channels of `x`
+    with the standard `x*cos + rotate_half(x)*sin` formula in fp32 and leave the
+    leading nope channels untouched. V4-Flash lays each head out as `[nope | rope]`,
+    matching the reference's `x[..., -rd:]` indexing.
+    """
+    cos = cos.repeat_interleave(2, dim=-1).unsqueeze(unsqueeze_dim)
+    sin = sin.repeat_interleave(2, dim=-1).unsqueeze(unsqueeze_dim)
+    rope_dim = cos.shape[-1]
+    nope, rope = x[..., :-rope_dim], x[..., -rope_dim:]
+    rotated = ((rope.float() * cos) + (rotate_half(rope).float() * sin)).to(x.dtype)
+    return torch.cat([nope, rotated], dim=-1)
+
+
 class DeepseekV4HCACompressor(nn.Module):
     """
     Heavily Compressed Attention compressor (paper §2.3.2, eqs. 20–23). compresses
@@ -121,6 +311,7 @@ class DeepseekV4HCACompressor(nn.Module):
 
     def __init__(self, config: DeepseekV4Config):
         super().__init__()
+        self.config = config
         self.compress_rate = config.compress_rates["heavily_compressed_attention"]
         self.head_dim = config.head_dim
         self.kv_proj = nn.Linear(config.hidden_size, self.head_dim, bias=False)
@@ -133,6 +324,30 @@ class DeepseekV4HCACompressor(nn.Module):
     def position_bias(self) -> torch.Tensor:
         return self._position_bias_holder(None)
 
+    @compile_dynamic_dims(dynamic_dims={"hidden_states": 1, "positions": 1}, fullgraph=True)
+    def _compress(
+        self,
+        hidden_states: torch.Tensor,
+        position_bias: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> torch.Tensor:
+        batch = hidden_states.shape[0]
+        hidden_dtype = hidden_states.dtype
+        x = hidden_states.float()
+        kv = F.linear(x, self.kv_proj.weight.float())
+        gate = F.linear(x, self.gate_proj.weight.float())
+        usable = (kv.shape[1] // self.compress_rate) * self.compress_rate
+        n_windows = usable // self.compress_rate
+        chunk_kv = kv[:, :usable].view(batch, n_windows, self.compress_rate, -1)
+        chunk_gate = gate[:, :usable].view(batch, n_windows, self.compress_rate, -1) + position_bias
+
+        # Align with sglang, fuse norm + rope in fp32, return bf16 at the end.
+        compressed = self.kv_norm(
+            (chunk_kv * chunk_gate.softmax(dim=2, dtype=torch.float32)).sum(dim=2)
+        )
+        cos, sin = self.rotary_emb(compressed, position_ids=positions, layer_type=self.rope_layer_type)
+        return apply_rotary_pos_emb(compressed.unsqueeze(1), cos, sin).squeeze(1).to(hidden_dtype)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -143,7 +358,7 @@ class DeepseekV4HCACompressor(nn.Module):
         *,
         cp_group: "torch.distributed.ProcessGroup | None" = None,
         packed_seq_params: PackedSeqParams | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         s_local = hidden_states.shape[1]
         if cp_group is None:
             cp_rank = 0
@@ -157,39 +372,26 @@ class DeepseekV4HCACompressor(nn.Module):
             n_local_windows = s_local // m
 
         batch, _, _ = hidden_states.shape
-        cache_layer = None
         device = hidden_states.device
-
-        kv = self.kv_proj(hidden_states)
-        gate = self.gate_proj(hidden_states)
-        if cache_layer is None:
-            usable = (kv.shape[1] // self.compress_rate) * self.compress_rate
-            chunk_kv, chunk_gate, first_window_position = kv[:, :usable], gate[:, :usable], first_window_position
-
-        if chunk_kv.shape[1] > 0:  # there were at least self.compress_rate tokens
-            n_windows = chunk_kv.shape[1] // self.compress_rate
-            chunk_kv = chunk_kv.view(batch, n_windows, self.compress_rate, -1)
-            chunk_gate = chunk_gate.view(batch, n_windows, self.compress_rate, -1) + self.position_bias.to(
-                chunk_gate.dtype
-            )
-            compressed = self.kv_norm(
-                (chunk_kv * chunk_gate.softmax(dim=2, dtype=torch.float32).to(chunk_kv.dtype)).sum(dim=2)
-            )
-
+        usable = (s_local // self.compress_rate) * self.compress_rate
+        if usable > 0:  # there were at least self.compress_rate tokens
+            n_windows = usable // self.compress_rate
             # position ids compat with THD format
             if packed_seq_params is None:
-                positions = torch.arange(n_windows, device=compressed.device)
+                positions = torch.arange(n_windows, device=device)
                 positions = (positions * self.compress_rate + first_window_position).unsqueeze(0).expand(batch, -1)
             else:
-                # todo zz: redo wnd pos ids
                 positions = packed_seq_params.layout.per_m[self.compress_rate].wnd_pos_ids
                 assert positions.shape == (n_windows,)
                 positions = positions.unsqueeze(0).expand(batch, -1)
 
-            cos, sin = self.rotary_emb(compressed, position_ids=positions, layer_type=self.rope_layer_type)
-            compressed = apply_rotary_pos_emb(compressed.unsqueeze(1), cos, sin).squeeze(1)
+            compressed = self._compress(hidden_states, self.position_bias, positions)
+            if self.config.fp8_qat:
+                # hca compressed torch.Size([1, 1, 512])
+                nope = self.config.head_dim - self.config.qk_rope_head_dim
+                compressed = torch.cat([fp8_simulate_qat(compressed[..., :nope], 64), compressed[..., nope:]], dim=-1)
         else:
-            compressed = chunk_kv.new_zeros((batch, 0, self.head_dim))
+            compressed = hidden_states.new_zeros((batch, 0, self.head_dim))
 
         compressed_kv = compressed.unsqueeze(1)
 
@@ -205,31 +407,48 @@ class DeepseekV4HCACompressor(nn.Module):
         seq_len = position_ids.shape[1]
         assert compressed_len > 0, "compressed_len should be greater than 0"
 
-        # query `t` may only see cache entries at pos `w` t > w * compress_rate (ex: t=7, w=2 t does not attend to it).
-        if packed_seq_params is None:
-            entry_indices = torch.arange(compressed_len, device=compressed_kv.device)
-            causal_threshold = (position_ids + 1) // self.compress_rate  # [B, S]
-            block_bias = compressed_kv.new_zeros((batch, 1, seq_len, compressed_len))
-            block_bias = block_bias.masked_fill(
-                entry_indices.view(1, 1, 1, -1) >= causal_threshold.unsqueeze(1).unsqueeze(-1),
-                float("-inf"),
-            )
+        block_bias = None
+        compressed_topk = None
+        if self.config.attn_backend == 'eager':
+            # query `t` may only see cache entries at pos `w` t > w * compress_rate (ex: t=7, w=2 t does not attend to it).
+            if packed_seq_params is None:
+                entry_indices = torch.arange(compressed_len, device=compressed_kv.device)
+                causal_threshold = (position_ids + 1) // self.compress_rate  # [B, S]
+                block_bias = compressed_kv.new_zeros((batch, 1, seq_len, compressed_len))
+                block_bias = block_bias.masked_fill(
+                    entry_indices.view(1, 1, 1, -1) >= causal_threshold.unsqueeze(1).unsqueeze(-1),
+                    float("-inf"),
+                )
+            else:
+                # [b=1, h=1, s_local, n_windows]
+                wnd_idx = torch.arange(compressed_len, device=device)
+                per_m = packed_seq_params.layout.per_m[self.compress_rate]
+                future_mask = wnd_idx.view(1, 1, 1, -1) >= per_m.causal_threshold_per_token.view(1, 1, -1, 1)
+
+                # [s_local, n_windows] bool mask, True if the token's seg is different from the window's seg
+                cross_seg_mask = packed_seq_params.layout.seg_id_per_token.unsqueeze(-1) != per_m.seg_id_per_wnd.unsqueeze(0)
+                future_mask = future_mask | cross_seg_mask.view(1, 1, s_local, compressed_len)
+
+                block_bias = compressed_kv.new_zeros((batch, 1, seq_len, compressed_len))
+                block_bias = block_bias.masked_fill(future_mask, float("-inf"))
         else:
-            # [b=1, h=1, s_local, n_windows]
-            # todo zz: redo causal threshold, seg_id_per_token
-            # todo zz: wnd idx = arange(compressed_len//2) + arange(half + compressed_len//2)
-            wnd_idx = torch.arange(compressed_len, device=device)
-            per_m = packed_seq_params.layout.per_m[self.compress_rate]
-            future_mask = wnd_idx.view(1, 1, 1, -1) >= per_m.causal_threshold_per_token.view(1, 1, -1, 1)
+            entry_indices = torch.arange(compressed_len, device=compressed_kv.device)
+            if packed_seq_params is None:
+                causal_threshold = (position_ids + 1) // self.compress_rate  # [B, S]
+                invalid = entry_indices.view(1, 1, -1) >= causal_threshold.unsqueeze(-1)
+            else:
+                per_m = packed_seq_params.layout.per_m[self.compress_rate]
+                future_mask = entry_indices.view(1, 1, -1) >= per_m.causal_threshold_per_token.view(1, -1, 1)
+                cross_seg_mask = (
+                    packed_seq_params.layout.seg_id_per_token.unsqueeze(-1)
+                    != per_m.seg_id_per_wnd.unsqueeze(0)
+                ).view(1, s_local, compressed_len)
+                invalid = future_mask | cross_seg_mask
 
-            # [s_local, n_windows] bool mask, True if the token's seg is different from the window's seg
-            cross_seg_mask = packed_seq_params.layout.seg_id_per_token.unsqueeze(-1) != per_m.seg_id_per_wnd.unsqueeze(0)
-            future_mask = future_mask | cross_seg_mask.view(1, 1, s_local, compressed_len)
+            compressed_topk = entry_indices.view(1, 1, -1).expand(batch, seq_len, -1).int()
+            compressed_topk = compressed_topk.masked_fill(invalid, -1)
 
-            block_bias = compressed_kv.new_zeros((batch, 1, seq_len, compressed_len))
-            block_bias = block_bias.masked_fill(future_mask, float("-inf"))
-
-        return compressed_kv, block_bias
+        return compressed_kv, block_bias, compressed_topk
 
 
 class DeepseekV4Indexer(nn.Module):
@@ -265,6 +484,7 @@ class DeepseekV4Indexer(nn.Module):
 
     def __init__(self, config: DeepseekV4Config):
         super().__init__()
+        self.config = config
         self.compress_rate = config.compress_rates["compressed_sparse_attention"]
         self.num_heads = config.index_n_heads
         self.head_dim = config.index_head_dim
@@ -283,6 +503,56 @@ class DeepseekV4Indexer(nn.Module):
     def position_bias(self) -> torch.Tensor:
         return self._position_bias_holder(None)
 
+    @compile_dynamic_dims(dynamic_dims={"hidden_states": 1, "first_of_seg": 0, "positions": 1}, fullgraph=True)
+    def _compress(
+        self,
+        hidden_states: torch.Tensor,
+        position_bias: torch.Tensor,
+        first_of_seg: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> torch.Tensor:
+        batch = hidden_states.shape[0]
+        hidden_dtype = hidden_states.dtype
+        x = hidden_states.float()
+        kv = F.linear(x, self.kv_proj.weight.float())
+        gate = F.linear(x, self.gate_proj.weight.float())
+        usable = (kv.shape[1] // self.compress_rate) * self.compress_rate
+        n_windows = usable // self.compress_rate
+        ratio = self.compress_rate
+        chunk_kv = kv[:, :usable].view(batch, n_windows, ratio, -1)
+        chunk_gate = gate[:, :usable].view(batch, n_windows, ratio, -1) + position_bias
+
+        # Same Ca / Cb overlap layout as the outer CSA compressor, at index_head_dim.
+        new_kv = chunk_kv.new_zeros((batch, n_windows, 2 * ratio, self.head_dim))
+        new_gate = chunk_gate.new_full((batch, n_windows, 2 * ratio, self.head_dim), float("-inf"))
+        new_kv[:, :, ratio:] = chunk_kv[..., self.head_dim :]
+        new_gate[:, :, ratio:] = chunk_gate[..., self.head_dim :]
+        new_kv[:, 1:, :ratio] = chunk_kv[:, :-1, :, : self.head_dim]
+        new_gate[:, 1:, :ratio] = chunk_gate[:, :-1, :, : self.head_dim]
+
+        # THD-only: gate out cross-seg Ca slots (segment boundary windows
+        # would otherwise pull last-m tokens of the previous seg into the
+        # current seg's compressed entry) and pad-token Ca/Cb slots
+        # (pad logits would otherwise dilute the per-window softmax).
+        first_of_seg = first_of_seg.view(1, -1, 1, 1)
+        new_gate[:, :, :ratio].masked_fill_(first_of_seg, float("-inf"))
+        new_kv[:, :, :ratio].masked_fill_(first_of_seg, 0)
+
+        softmax_w = new_gate.softmax(dim=2, dtype=torch.float32)
+
+        # Align with sglang, fuse norm + rope in fp32, return bf16 at the end.
+        compressed = self.kv_norm(
+            (new_kv * softmax_w).sum(dim=2)
+        )
+        cos, sin = self.rotary_emb(compressed, position_ids=positions, layer_type=self.rope_layer_type)
+        return apply_rotary_pos_emb(compressed.unsqueeze(1), cos, sin).squeeze(1)
+
+    @compile_dynamic_dims(dynamic_dims={"q": 2, "local_hidden_states": 1, "position_ids": 1}, fullgraph=True)
+    def _q_rope(self, q: torch.Tensor, local_hidden_states: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
+        # todo 加多一个 position_ids_zz，预先计算完成。
+        cos_q, sin_q = self.rotary_emb(local_hidden_states, position_ids=position_ids, layer_type=self.rope_layer_type)
+        return apply_rotary_pos_emb(q, cos_q, sin_q).transpose(1, 2)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -295,6 +565,7 @@ class DeepseekV4Indexer(nn.Module):
         packed_seq_params: PackedSeqParams | None = None,
     ) -> torch.LongTensor:
         s_local = position_ids.shape[1]
+        # q_residual.shape=torch.Size([1, s_local, q_lora_rank=1024])
         assert q_residual.shape[1] == s_local
         if cp_group is None:
             cp_rank = 0
@@ -308,80 +579,52 @@ class DeepseekV4Indexer(nn.Module):
             assert s_local % m == 0
             l_prefix = 0 if cp_rank == 0 else m
 
-            # todo zz: 去掉 +cp -thd 路径，用 thd + 1 seg 路径即可。
             first_window_position = cp_rank * s_local - l_prefix
             n_local_windows = s_local // m
             n_prefix_windows = l_prefix // m
             if n_prefix_windows > 0:
-                # todo zz: 2 x lprefix
-                # todo zz: middle slice + cat ? expensive ? 2 prefix at head?
                 assert hidden_states.shape[1] == l_prefix + s_local
                 local_hidden_states = hidden_states[:, l_prefix:, :]
             else:
                 local_hidden_states = hidden_states
 
         batch, _, _ = hidden_states.shape
-        cache_layer = None
         device = hidden_states.device
 
         # ---- per-rank compression (was compress_local) ----
-        kv = self.kv_proj(hidden_states)
-        gate = self.gate_proj(hidden_states)
-
-        if cache_layer is None:
-            usable = (kv.shape[1] // self.compress_rate) * self.compress_rate
-            chunk_kv, chunk_gate, first_window_position = kv[:, :usable], gate[:, :usable], first_window_position
-
-        if chunk_kv.shape[1] > 0:
-            n_windows = chunk_kv.shape[1] // self.compress_rate
-            ratio = self.compress_rate
-            chunk_kv = chunk_kv.view(batch, n_windows, ratio, -1)
-            chunk_gate = chunk_gate.view(batch, n_windows, ratio, -1) + self.position_bias.to(chunk_gate.dtype)
-
-            # todo zz: write a op to mv
-            # Same Ca / Cb overlap layout as the outer CSA compressor, at index_head_dim.
-            new_kv = chunk_kv.new_zeros((batch, n_windows, 2 * ratio, self.head_dim))
-            new_gate = chunk_gate.new_full((batch, n_windows, 2 * ratio, self.head_dim), float("-inf"))
-            new_kv[:, :, ratio:] = chunk_kv[..., self.head_dim :]
-            new_gate[:, :, ratio:] = chunk_gate[..., self.head_dim :]
-            if n_windows > 1:
-                new_kv[:, 1:, :ratio] = chunk_kv[:, :-1, :, : self.head_dim]
-                new_gate[:, 1:, :ratio] = chunk_gate[:, :-1, :, : self.head_dim]
-
-            # THD-only: gate out cross-seg Ca slots (segment boundary windows
-            # would otherwise pull last-m tokens of the previous seg into the
-            # current seg's compressed entry) and pad-token Ca/Cb slots
-            # (pad logits would otherwise dilute the per-window softmax).
-            if packed_seq_params is not None:
-                per_m = packed_seq_params.layout.per_m[self.compress_rate]
-                # todo zz: zz it
-                first_of_seg = per_m.first_of_seg_window_mask_with_prefix  # [n_windows]
-                new_gate[:, first_of_seg, :ratio] = float("-inf")
-                new_kv[:, first_of_seg, :ratio] = 0
-
-            softmax_w = new_gate.softmax(dim=2, dtype=torch.float32)
-            compressed = self.kv_norm(
-                (new_kv * softmax_w.to(new_kv.dtype)).sum(dim=2)
-            )
-
+        usable = (hidden_states.shape[1] // self.compress_rate) * self.compress_rate
+        if usable > 0:
+            n_windows = usable // self.compress_rate
             # position ids compat with THD format
             if packed_seq_params is None:
-                positions = torch.arange(n_windows, device=compressed.device)
+                positions = torch.arange(n_windows, device=device)
                 positions = positions * self.compress_rate + first_window_position
+                first_of_seg = torch.zeros(n_windows, dtype=torch.bool, device=device)
             else:
-                positions = packed_seq_params.layout.per_m[self.compress_rate].wnd_pos_ids_with_prefix
+                per_m = packed_seq_params.layout.per_m[self.compress_rate]
+                positions = per_m.wnd_pos_ids_with_prefix
                 assert positions.shape == (n_windows,)
+                first_of_seg = per_m.first_of_seg_window_mask_with_prefix
 
             positions = positions.unsqueeze(0).expand(batch, -1)
-            cos, sin = self.rotary_emb(compressed, position_ids=positions, layer_type=self.rope_layer_type)
-            compressed = apply_rotary_pos_emb(compressed.unsqueeze(1), cos, sin).squeeze(1)
+            compressed = self._compress(
+                hidden_states, self.position_bias, first_of_seg, positions
+            )
+            if self.config.fp4_qat_indexer:
+                compressed = rotate_activation(compressed)
+                compressed = fp4_simulate_qat(compressed, 32)
+            elif self.config.fp8_qat:
+                # indexer compressed torch.Size([1, 32, 128])
+                # Align with sglang, use FP32 hadamard + FP8 QAT with block size 128
+                compressed = rotate_activation(compressed)
+                compressed = fp8_simulate_qat(compressed, 128)
+            compressed = compressed.to(hidden_states.dtype)
         else:
-            compressed = chunk_kv.new_zeros((batch, 0, self.head_dim))
+            compressed = hidden_states.new_zeros((batch, 0, self.head_dim))
 
         # [B, n_windows, head_dim]
         compressed_kv = compressed
 
-        # todo zz: drop middle zz head
         # ---- CP stage-2: trim duplicate prefix windows + all-gather ----
         if cp_group is not None:
             assert n_local_windows is not None
@@ -390,15 +633,102 @@ class DeepseekV4Indexer(nn.Module):
                 compressed_kv.unsqueeze(1), cp_group, n_prefix_windows, n_local_windows,
             ).squeeze(1)
 
-        cos_q, sin_q = self.rotary_emb(local_hidden_states, position_ids=position_ids, layer_type=self.rope_layer_type)
-        q = self.q_b_proj(q_residual).view(batch, s_local, -1, self.head_dim).transpose(1, 2)
-        q = apply_rotary_pos_emb(q, cos_q, sin_q).transpose(1, 2)
+        # todo 这里提前交换 q_r
+        if self.config.fp8_qat:
+            # indexer.wq_b is the indexer's only FP8 leaf on disk — simulate its
+            # weight quantization like the main-attention projections.
+            q = fp8_qat_linear(self.q_b_proj, q_residual, 128).view(
+                batch, s_local, -1, self.head_dim
+            ).transpose(1, 2)
+        else:
+            q = self.q_b_proj(q_residual).view(batch, s_local, -1, self.head_dim).transpose(1, 2)
+        q = self._q_rope(q.float(), local_hidden_states, position_ids)
+        if self.config.fp4_qat_indexer:
+            q = rotate_activation(q)
+            q = fp4_simulate_qat(q, 32)
+        elif self.config.fp8_qat:
+            # indexer q torch.Size([1, s/p, 64, 128])
+            # Align with sglang, use FP32 hadamard + FP8 QAT with block size 128
+            q = rotate_activation(q)
+            q = fp8_simulate_qat(q, 128)
+        q = q.to(hidden_states.dtype)
 
         # ReLU(q·kᵀ) * weights, then top-k
-        scores = torch.matmul(q.float(), compressed_kv.transpose(-1, -2).float().unsqueeze(1))  # [B, S, H, T]
-        scores = F.relu(scores) * self.softmax_scale
-        weights = self.weights_proj(local_hidden_states).float() * self.weights_scaling  # [B, S, H]
-        index_scores = (scores * weights.unsqueeze(-1)).sum(dim=2)  # [B, S, T]
+        b_rebalance_zz = (
+            cp_group is not None
+            and dist.get_world_size(cp_group) > 1
+            and packed_seq_params is not None
+            and self.config.indexer_backend == 'fused'
+        )
+        if self.config.indexer_backend == 'fused':
+            weights = self.weights_proj(local_hidden_states).float() * self.weights_scaling
+            q_sbhd = rearrange(q, 'b s h d -> s b h d').contiguous()
+            k_sbd = rearrange(compressed_kv, 'b t d -> t b d').contiguous()
+            w_sbh = rearrange(weights, 'b s h -> s b h').contiguous()
+            if packed_seq_params is None:
+                positions = position_ids[0].to(torch.int32)
+                cu_ks, cu_ke = make_causal_cu_ks_and_cu_ke_for_bshd(
+                    s_local, compressed_kv.shape[1], self.compress_rate, device, positions=positions,
+                )
+            else:
+                layout = packed_seq_params.layout
+                per_m = layout.per_m[self.compress_rate]
+                seg_starts = (packed_seq_params.cu_seqlens_q_padded[:-1] // self.compress_rate).to(device)
+                if b_rebalance_zz:
+                    assert layout.seg_id_per_token_zz is not None
+                    assert per_m.causal_threshold_per_token_zz is not None
+                    cu_ks = seg_starts[layout.seg_id_per_token_zz].to(torch.int32)
+                    cu_ke = per_m.causal_threshold_per_token_zz.to(device=device, dtype=torch.int32)
+                else:
+                    cu_ks = seg_starts[layout.seg_id_per_token].to(torch.int32)
+                    cu_ke = per_m.causal_threshold_per_token.to(device=device, dtype=torch.int32)
+
+            if b_rebalance_zz:
+                q_sbhd, w_sbh = indexer_zigzag_all_to_all(
+                    (q_sbhd, w_sbh),
+                    packed_seq_params,
+                    cp_group,
+                    seq_dim=0,
+                    cont_to_zz=True,
+                )
+
+            # dsv4 原版代码：q 是 fake quant fp4 的 bf16，kv 是 fake quant fp4 的 bf16。
+            # 目前先 fake quant 到 fp8，因为 sgl 还没有用 fp4 计算。晚点 fake quant 到 fp4。
+            # config.fp8：per-token cast → FP8 fused indexer。
+            # Caller masks future / cross-seg before top-k; skip dense clean_logits.
+            if self.config.fp8:
+                assert q_sbhd.shape == (s_local, batch, self.num_heads, self.head_dim)
+                assert k_sbd.shape[1:] == (batch, self.head_dim)
+                q_fp8, qs = per_token_cast(
+                    q_sbhd.reshape(s_local * batch * self.num_heads, self.head_dim),
+                    "e4m3",
+                    128,
+                    round_sf=True,
+                )
+                k_fp8, ks = per_token_cast(
+                    k_sbd.reshape(k_sbd.shape[0] * batch, self.head_dim),
+                    "e4m3",
+                    128,
+                    round_sf=True,
+                )
+                q_fp8 = q_fp8.view(s_local, batch, self.num_heads, self.head_dim)
+                k_fp8 = k_fp8.view(k_sbd.shape[0], batch, self.head_dim)
+                qs = qs.to(torch.float8_e8m0fnu).view(s_local, batch, self.num_heads, -1)
+                ks = ks.to(torch.float8_e8m0fnu).view(k_sbd.shape[0], batch, -1)
+                index_scores = batched_indexer_fwd(
+                    q_fp8, k_fp8, w_sbh, cu_ks, cu_ke, clean_logits=False, qs=qs, ks=ks,
+                )
+            else:
+                index_scores = batched_indexer_fwd(
+                    q_sbhd, k_sbd, w_sbh, cu_ks, cu_ke, clean_logits=False,
+                )  # [B, S, T]
+
+        else:
+            scores = torch.matmul(q.float(), compressed_kv.transpose(-1, -2).float().unsqueeze(1))  # [B, S, H, T]
+            scores = F.relu(scores) * self.softmax_scale
+            weights = self.weights_proj(local_hidden_states).float() * self.weights_scaling  # [B, S, H]
+            index_scores = (scores * weights.unsqueeze(-1)).sum(dim=2)  # [B, S, T]
+
         compressed_len = compressed_kv.shape[1]
         top_k = min(self.index_topk, compressed_len)
 
@@ -408,36 +738,55 @@ class DeepseekV4Indexer(nn.Module):
         # 12 to 16. Thus we need to make sure that top_k does not land in that range.
         # Picks that still point past `causal_threshold` (early queries with too few ready
         # blocks) are replaced with a `-1` sentinel that the compresser treats as invalid.
-        if compressed_len > 0:
-            if packed_seq_params is None:
-                causal_threshold = (position_ids + 1) // self.compress_rate  # [B, S]
-                entry_indices = torch.arange(compressed_len, device=index_scores.device)
-                future_mask = entry_indices.view(1, 1, -1) >= causal_threshold.unsqueeze(-1)  # [B, S, T]
-                index_scores = index_scores.masked_fill(future_mask, float("-inf"))
-                top_k_indices = index_scores.topk(top_k, dim=-1).indices  # [B, S, k]
-                invalid = top_k_indices >= causal_threshold.unsqueeze(-1)
-            else:
-                # [b=1, s_local, n_windows]
-                # todo zz: redo wnd idx
-                wnd_idx = torch.arange(compressed_len, device=device)
-                per_m = packed_seq_params.layout.per_m[self.compress_rate]
-                future_mask = wnd_idx.view(1, 1, -1) >= per_m.causal_threshold_per_token.view(1, -1, 1)
+        assert compressed_len > 0
 
-                # [s_local, n_windows] bool mask, True if the token's seg is different from the window's seg
-                cross_seg_mask = packed_seq_params.layout.seg_id_per_token.unsqueeze(-1) != per_m.seg_id_per_wnd.unsqueeze(0)
-                future_mask = future_mask | cross_seg_mask.view(1, s_local, compressed_len)
-                index_scores = index_scores.masked_fill(future_mask, float("-inf"))
-                top_k_indices = index_scores.topk(top_k, dim=-1).indices  # [B, S, k]
-
-                # invalid: top-k landed on a future window OR a window from a different seg.
-                future_invalid = top_k_indices >= per_m.causal_threshold_per_token.view(1, -1, 1)
-                # gather seg id at each picked window: [B=1, s_local, k]
-                seg_id_at_topk = per_m.seg_id_per_wnd[top_k_indices]
-                cross_seg_invalid = seg_id_at_topk != packed_seq_params.layout.seg_id_per_token.view(1, -1, 1)
-                invalid = future_invalid | cross_seg_invalid
-
+        if packed_seq_params is None:
+            causal_threshold = (position_ids + 1) // self.compress_rate  # [B, S]
+            entry_indices = torch.arange(compressed_len, device=index_scores.device)
+            future_mask = entry_indices.view(1, 1, -1) >= causal_threshold.unsqueeze(-1)  # [B, S, T]
+            index_scores = index_scores.masked_fill(future_mask, float("-inf"))
+            top_k_indices = index_scores.topk(top_k, dim=-1).indices  # [B, S, k]
+            invalid = top_k_indices >= causal_threshold.unsqueeze(-1)
             return torch.where(invalid, torch.full_like(top_k_indices, -1), top_k_indices)
-        return index_scores.topk(top_k, dim=-1).indices
+
+        layout = packed_seq_params.layout
+        per_m = layout.per_m[self.compress_rate]
+        if b_rebalance_zz:
+            assert layout.seg_id_per_token_zz is not None
+            assert per_m.causal_threshold_per_token_zz is not None
+            causal_threshold = per_m.causal_threshold_per_token_zz
+            seg_id_per_token = layout.seg_id_per_token_zz
+        else:
+            causal_threshold = per_m.causal_threshold_per_token
+            seg_id_per_token = layout.seg_id_per_token
+
+        # [b=1, s_local, n_windows]
+        wnd_idx = torch.arange(compressed_len, device=device)
+        future_mask = wnd_idx.view(1, 1, -1) >= causal_threshold.view(1, -1, 1)
+
+        # [s_local, n_windows] bool mask, True if the token's seg is different from the window's seg
+        cross_seg_mask = seg_id_per_token.unsqueeze(-1) != per_m.seg_id_per_wnd.unsqueeze(0)
+        future_mask = future_mask | cross_seg_mask.view(1, s_local, compressed_len)
+        index_scores = index_scores.masked_fill(future_mask, float("-inf"))
+        top_k_indices = index_scores.topk(top_k, dim=-1).indices  # [B, S, k]
+
+        # invalid: top-k landed on a future window OR a window from a different seg.
+        future_invalid = top_k_indices >= causal_threshold.view(1, -1, 1)
+        # gather seg id at each picked window: [B=1, s_local, k]
+        seg_id_at_topk = per_m.seg_id_per_wnd[top_k_indices]
+        cross_seg_invalid = seg_id_at_topk != seg_id_per_token.view(1, -1, 1)
+        invalid = future_invalid | cross_seg_invalid
+        top_k_indices = torch.where(invalid, torch.full_like(top_k_indices, -1), top_k_indices)
+
+        if b_rebalance_zz:
+            (top_k_indices,) = indexer_zigzag_all_to_all(
+                (top_k_indices,),
+                packed_seq_params,
+                cp_group,
+                seq_dim=1,
+                cont_to_zz=False,
+            )
+        return top_k_indices
 
 
 class DeepseekV4CSACompressor(nn.Module):
@@ -466,6 +815,7 @@ class DeepseekV4CSACompressor(nn.Module):
 
     def __init__(self, config: DeepseekV4Config):
         super().__init__()
+        self.config = config
         self.compress_rate = config.compress_rates["compressed_sparse_attention"]
         self.head_dim = config.head_dim
         self.kv_proj = nn.Linear(config.hidden_size, 2 * self.head_dim, bias=False)
@@ -480,6 +830,56 @@ class DeepseekV4CSACompressor(nn.Module):
     def position_bias(self) -> torch.Tensor:
         return self._position_bias_holder(None)
 
+    @compile_dynamic_dims(dynamic_dims={"hidden_states": 1, "first_of_seg": 0, "positions": 1}, fullgraph=True)
+    def _compress(
+        self,
+        hidden_states: torch.Tensor,
+        position_bias: torch.Tensor,
+        first_of_seg: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> torch.Tensor:
+        batch = hidden_states.shape[0]
+        hidden_dtype = hidden_states.dtype
+        x = hidden_states.float()
+        kv = F.linear(x, self.kv_proj.weight.float())
+        gate = F.linear(x, self.gate_proj.weight.float())
+        usable = (kv.shape[1] // self.compress_rate) * self.compress_rate
+        n_windows = usable // self.compress_rate
+        ratio = self.compress_rate
+        chunk_kv = kv[:, :usable].view(batch, n_windows, ratio, -1)
+        chunk_gate = gate[:, :usable].view(batch, n_windows, ratio, -1) + position_bias
+
+        # Lay out the two series in [B, n_win, 2*ratio, head_dim]: Cb
+        # (`[..., head_dim:]`) goes in the second half (current window),
+        # Ca of the previous window (`[..., :head_dim]`) goes in the
+        # first half. Window 0 has no previous window, so its first half
+        # stays zero-kv / -inf-gate (softmax weight 0).
+        new_kv = chunk_kv.new_zeros((batch, n_windows, 2 * ratio, self.head_dim))
+        new_gate = chunk_gate.new_full((batch, n_windows, 2 * ratio, self.head_dim), float("-inf"))
+        new_kv[:, :, ratio:] = chunk_kv[..., self.head_dim :]
+        new_gate[:, :, ratio:] = chunk_gate[..., self.head_dim :]
+        new_kv[:, 1:, :ratio] = chunk_kv[:, :-1, :, : self.head_dim]
+        new_gate[:, 1:, :ratio] = chunk_gate[:, :-1, :, : self.head_dim]
+
+        # THD-only: gate out cross-seg Ca slots (segment boundary windows
+        # would otherwise pull last-m tokens of the previous seg into the
+        # current seg's compressed entry) and pad-token Ca/Cb slots
+        # (pad logits would otherwise dilute the per-window softmax).
+        first_of_seg = first_of_seg.view(1, -1, 1, 1)
+        new_gate[:, :, :ratio].masked_fill_(first_of_seg, float("-inf"))
+        new_kv[:, :, :ratio].masked_fill_(first_of_seg, 0)
+
+        # Softmax in fp32 for stability (logits in bf16/fp16 can collapse pairs that
+        # only differ by a small amount, especially with large window widths).
+        softmax_w = new_gate.softmax(dim=2, dtype=torch.float32)
+
+        # Align with sglang, fuse norm + rope in fp32, return bf16 at the end.
+        compressed = self.kv_norm(
+            (new_kv * softmax_w).sum(dim=2)
+        )
+        cos, sin = self.rotary_emb(compressed, position_ids=positions, layer_type=self.rope_layer_type)
+        return apply_rotary_pos_emb(compressed.unsqueeze(1), cos, sin).squeeze(1).to(hidden_dtype)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -490,7 +890,7 @@ class DeepseekV4CSACompressor(nn.Module):
         *,
         cp_group: "torch.distributed.ProcessGroup | None" = None,
         packed_seq_params: PackedSeqParams | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         s_local = hidden_states.shape[1]
         if cp_group is None:
             first_window_position = 0
@@ -514,66 +914,33 @@ class DeepseekV4CSACompressor(nn.Module):
 
         batch, _, _ = hidden_states.shape
         assert s_local == position_ids.shape[1]
-        cache_layer = None
         device = hidden_states.device
 
         # ---- per-rank outer compression (was compress_local) ----
-        kv = self.kv_proj(hidden_states)
-        gate = self.gate_proj(hidden_states)
-
-        if cache_layer is None:
-            usable = (kv.shape[1] // self.compress_rate) * self.compress_rate
-            chunk_kv, chunk_gate, first_window_position = kv[:, :usable], gate[:, :usable], first_window_position
-
-        if chunk_kv.shape[1] > 0:
-            n_windows = chunk_kv.shape[1] // self.compress_rate
-            ratio = self.compress_rate
-            chunk_kv = chunk_kv.view(batch, n_windows, ratio, -1)
-            chunk_gate = chunk_gate.view(batch, n_windows, ratio, -1) + self.position_bias.to(chunk_gate.dtype)
-
-            # Lay out the two series in [B, n_win, 2*ratio, head_dim]: Cb
-            # (`[..., head_dim:]`) goes in the second half (current window),
-            # Ca of the previous window (`[..., :head_dim]`) goes in the
-            # first half. Window 0 has no previous window, so its first half
-            # stays zero-kv / -inf-gate (softmax weight 0).
-            new_kv = chunk_kv.new_zeros((batch, n_windows, 2 * ratio, self.head_dim))
-            new_gate = chunk_gate.new_full((batch, n_windows, 2 * ratio, self.head_dim), float("-inf"))
-            new_kv[:, :, ratio:] = chunk_kv[..., self.head_dim :]
-            new_gate[:, :, ratio:] = chunk_gate[..., self.head_dim :]
-            if n_windows > 1:
-                new_kv[:, 1:, :ratio] = chunk_kv[:, :-1, :, : self.head_dim]
-                new_gate[:, 1:, :ratio] = chunk_gate[:, :-1, :, : self.head_dim]
-
-            # THD-only: gate out cross-seg Ca slots (segment boundary windows
-            # would otherwise pull last-m tokens of the previous seg into the
-            # current seg's compressed entry) and pad-token Ca/Cb slots
-            # (pad logits would otherwise dilute the per-window softmax).
-            if packed_seq_params is not None:
-                per_m = packed_seq_params.layout.per_m[self.compress_rate]
-                first_of_seg = per_m.first_of_seg_window_mask_with_prefix  # [n_windows]
-                new_gate[:, first_of_seg, :ratio] = float("-inf")
-                new_kv[:, first_of_seg, :ratio] = 0
-
-            # Softmax in fp32 for stability (logits in bf16/fp16 can collapse pairs that
-            # only differ by a small amount, especially with large window widths).
-            softmax_w = new_gate.softmax(dim=2, dtype=torch.float32)
-            compressed = self.kv_norm(
-                (new_kv * softmax_w.to(new_kv.dtype)).sum(dim=2)
-            )
-
+        usable = (hidden_states.shape[1] // self.compress_rate) * self.compress_rate
+        if usable > 0:
+            n_windows = usable // self.compress_rate
             # position ids compat with THD format
             if packed_seq_params is None:
-                positions = torch.arange(n_windows, device=compressed.device)
+                positions = torch.arange(n_windows, device=device)
                 positions = positions * self.compress_rate + first_window_position
+                first_of_seg = torch.zeros(n_windows, dtype=torch.bool, device=device)
             else:
-                positions = packed_seq_params.layout.per_m[self.compress_rate].wnd_pos_ids_with_prefix
+                per_m = packed_seq_params.layout.per_m[self.compress_rate]
+                positions = per_m.wnd_pos_ids_with_prefix
                 assert positions.shape == (n_windows,)
+                first_of_seg = per_m.first_of_seg_window_mask_with_prefix
 
             positions = positions.unsqueeze(0).expand(batch, -1)
-            cos, sin = self.rotary_emb(compressed, position_ids=positions, layer_type=self.rope_layer_type)
-            compressed = apply_rotary_pos_emb(compressed.unsqueeze(1), cos, sin).squeeze(1)
+            compressed = self._compress(
+                hidden_states, self.position_bias, first_of_seg, positions
+            )
+            if self.config.fp8_qat:
+                # csa compressed torch.Size([1, 32, 512])
+                nope = self.config.head_dim - self.config.qk_rope_head_dim
+                compressed = torch.cat([fp8_simulate_qat(compressed[..., :nope], 64), compressed[..., nope:]], dim=-1)
         else:
-            compressed = chunk_kv.new_zeros((batch, 0, self.head_dim))
+            compressed = hidden_states.new_zeros((batch, 0, self.head_dim))
 
         # [B, 1, T_local, head_dim]
         compressed_kv = compressed.unsqueeze(1)
@@ -594,32 +961,27 @@ class DeepseekV4CSACompressor(nn.Module):
         # at the valid top-k entries and leaves `-inf` everywhere else (the
         # scatter sentinel `compressed_len` falls into a one-wider tail column
         # that we drop afterwards).
-        top_k_indices = self.indexer(
-            hidden_states, q_residual, position_ids, past_key_values, layer_idx,
-            cp_group=cp_group,
-            packed_seq_params=packed_seq_params,
-        )
+        # TODO: Remove no_grad when the indexer has a differentiable training objective.
+        with torch.no_grad():
+            top_k_indices = self.indexer(
+                hidden_states, q_residual, position_ids, past_key_values, layer_idx,
+                cp_group=cp_group,
+                packed_seq_params=packed_seq_params,
+            )
         compressed_len = compressed_kv.shape[2]
-        valid = top_k_indices >= 0  # [B, S, k]
-        # Per-query block bias: query `t` may only see the cache entries that are <= `seq_len // m`
-        # and in these, only the ones marked valid by the indexer. Everything else is `-inf`.
-        # While the above negated the indexer, here we apply the "causal" masking.
-        safe_indices = torch.where(valid, top_k_indices, torch.full_like(top_k_indices, compressed_len))
-        block_bias = compressed_kv.new_full((batch, 1, s_local, compressed_len + 1), float("-inf"))
-        block_bias.scatter_(-1, safe_indices.unsqueeze(1), 0.0)
-        return compressed_kv, block_bias[..., :compressed_len]
 
-
-def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
-    """
-    This is the equivalent of torch.repeat_interleave(x, dim=1, repeats=n_rep). The hidden states go from (batch,
-    num_key_value_heads, seqlen, head_dim) to (batch, num_attention_heads, seqlen, head_dim)
-    """
-    batch, num_key_value_heads, slen, head_dim = hidden_states.shape
-    if n_rep == 1:
-        return hidden_states
-    hidden_states = hidden_states[:, :, None, :, :].expand(batch, num_key_value_heads, n_rep, slen, head_dim)
-    return hidden_states.reshape(batch, num_key_value_heads * n_rep, slen, head_dim)
+        if self.config.attn_backend == 'eager':
+            valid = top_k_indices >= 0  # [B, S, k]
+            # Per-query block bias: query `t` may only see the cache entries that are <= `seq_len // m`
+            # and in these, only the ones marked valid by the indexer. Everything else is `-inf`.
+            # While the above negated the indexer, here we apply the "causal" masking.
+            safe_indices = torch.where(valid, top_k_indices, torch.full_like(top_k_indices, compressed_len))
+            block_bias = compressed_kv.new_full((batch, 1, s_local, compressed_len + 1), float("-inf"))
+            block_bias.scatter_(-1, safe_indices.unsqueeze(1), 0.0)
+            block_bias = block_bias[..., :compressed_len]
+        else:
+            block_bias = None
+        return compressed_kv, block_bias, top_k_indices.int()
 
 
 COMPRESSOR_CLASSES = {
@@ -627,6 +989,57 @@ COMPRESSOR_CLASSES = {
     "compressed_sparse_attention": DeepseekV4CSACompressor,
     "heavily_compressed_attention": DeepseekV4HCACompressor,
 }
+
+
+class DeepseekV4GroupedLinear(nn.Linear):
+    """Block-diagonal grouped linear used by the grouped output projection
+
+    The core attention's stacked output is `num_attention_heads* head_dim`-dim,
+    which is *very* large (V4-Flash: 32768; V4-Pro: 65536). A direct
+    `num_attention_heads*head_dim → hidden_size` projection would dominate the
+    per-token cost. The paper sidesteps that by splitting the heads into `g`
+    groups, projecting each `num_attention_heads * head_dim/g`-dim group
+    independently to a `d_g`-dim intermediate output (with
+    `d_g < num_attention_heads * head_dim/g`), and then mixing the resulting
+    `g·d_g` vector to `hidden_size` through a single follow-up linear
+    (`self_attn.o_b_proj`). This module owns the per-group block
+    (`self_attn.o_a_proj`).
+
+    Vendored from transformers 5.8.1
+    (``transformers.models.deepseek_v4.modeling_deepseek_v4``) with one local
+    modification: when ``qat_config.fp4_qat`` is enabled, the weight is passed
+    through ``fp8_simulate_qat_128x128`` (E4M3 + E8M0, 128×128 tiles) before
+    the grouped GEMM, matching official ``wo_a`` FP8 storage and the sglang
+    update path. ``qat_config`` is read at forward time because ``apply_hp``
+    patches the config object after module construction.
+    """
+
+    def __init__(
+        self,
+        in_features_per_group: int,
+        out_features: int,
+        n_groups: int,
+        bias: bool = False,
+        qat_config=None,
+    ):
+        super().__init__(in_features_per_group, out_features, bias=bias)
+        self.n_groups = n_groups
+        self.qat_config = qat_config
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        input_shape = x.shape[:-2]
+        hidden_dim = x.shape[-1]
+        w = self.weight
+        if self.qat_config is not None and getattr(self.qat_config, "fp4_qat", False):
+            assert fp8_simulate_qat_128x128 is not None and fp8_simulate_qat is not None, (
+                "fp4_qat requires fp8_simulate_qat_128x128 and fp8_simulate_qat (tilelang)"
+            )
+            x = fp8_simulate_qat(x, 128)
+            w = fp8_simulate_qat_128x128(w)
+        w = w.view(self.n_groups, -1, hidden_dim).transpose(1, 2)
+        x = x.reshape(-1, self.n_groups, hidden_dim).transpose(0, 1)
+        y = torch.bmm(x, w).transpose(0, 1)
+        return y.reshape(*input_shape, self.n_groups, -1)
 
 
 class DeepseekV4Attention(nn.Module):
@@ -667,7 +1080,10 @@ class DeepseekV4Attention(nn.Module):
         self.kv_proj = nn.Linear(config.hidden_size, self.head_dim, bias=False)
         self.kv_norm = DeepseekV4RMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.o_a_proj = DeepseekV4GroupedLinear(
-            self.num_heads * self.head_dim // config.o_groups, config.o_groups * config.o_lora_rank, config.o_groups
+            self.num_heads * self.head_dim // config.o_groups,
+            config.o_groups * config.o_lora_rank,
+            config.o_groups,
+            qat_config=config,
         )
         self.o_b_proj = nn.Linear(config.o_groups * config.o_lora_rank, config.hidden_size, bias=False)
         self._sink_holder = _Fp32ParamHolder(self.num_heads)
@@ -686,6 +1102,14 @@ class DeepseekV4Attention(nn.Module):
     def sinks(self) -> torch.Tensor:
         return self._sink_holder(None)
 
+    @compile_dynamic_dims(dynamic_dims={"x": 2, "cos": 1, "sin": 1}, fullgraph=True)
+    def _norm_rope(self, norm: nn.Module, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        dtype = x.dtype
+        # Align with sglang, cast to fp32 first, let it pass to rope in fp32.
+        x = norm(x.float())
+        x = apply_rotary_pos_emb(x, cos, sin)
+        return x.to(dtype)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -694,6 +1118,7 @@ class DeepseekV4Attention(nn.Module):
         attention_mask: torch.Tensor | None,
         past_key_values: Cache | None = None,
         *,
+        swa_topk: torch.Tensor | None = None,
         packed_seq_params: PackedSeqParams | None = None,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -709,23 +1134,38 @@ class DeepseekV4Attention(nn.Module):
         # one that matches this layer's rope type (sliding → main, CSA/HCA → compress).
         cos, sin = position_embeddings[self.rope_layer_type]
 
-        q_residual = self.q_a_norm(self.q_a_proj(hidden_states))
-        q = self.q_b_proj(q_residual).view(*hidden_shape).transpose(1, 2)
-        q = self.q_b_norm(q)
-        q = apply_rotary_pos_emb(q, cos, sin)
+        if self.config.fp8_qat:
+            q_residual = self.q_a_norm(
+                fp8_qat_linear(self.q_a_proj, hidden_states, 128)
+            )
+            q = fp8_qat_linear(self.q_b_proj, q_residual, 128).view(*hidden_shape).transpose(1, 2)
+        else:
+            q_residual = self.q_a_norm(self.q_a_proj(hidden_states))
+            q = self.q_b_proj(q_residual).view(*hidden_shape).transpose(1, 2)
+        q = self._norm_rope(self.q_b_norm, q, cos, sin)
 
-        kv = self.kv_norm(self.kv_proj(hidden_states)).view(*hidden_shape).transpose(1, 2)
-        kv = apply_rotary_pos_emb(kv, cos, sin)
+        if self.config.fp8_qat:
+            kv = fp8_qat_linear(self.kv_proj, hidden_states, 128).view(*hidden_shape).transpose(1, 2)
+        else:
+            kv = self.kv_proj(hidden_states).view(*hidden_shape).transpose(1, 2)
+        kv = self._norm_rope(self.kv_norm, kv.float(), cos, sin)
+        if self.config.fp8_qat:
+            # attn kv torch.Size([1, 1, 128, 512])
+            nope = self.config.head_dim - self.config.qk_rope_head_dim
+            kv = torch.cat([fp8_simulate_qat(kv[..., :nope], 64), kv[..., nope:]], dim=-1)
+        kv = kv.to(hidden_states.dtype)
 
         if past_key_values is not None:  # sliding where K==V
             kv = past_key_values.update(kv, kv, self.layer_idx)[0]
 
         block_bias = None
+        compressed_topk = None
         assert position_ids is not None
         if not cp_active:
             # ----- non-CP path (upstream-equivalent) -----
+            swa_kv_len = kv.shape[2]
             if self.compressor is not None:  # Compressed KV (CSA or HCA)
-                compressed_kv, block_bias = self.compressor(
+                compressed_kv, block_bias, compressed_topk = self.compressor(
                     hidden_states, q_residual, position_ids, past_key_values, self.layer_idx,
                     packed_seq_params=packed_seq_params,
                 )
@@ -735,12 +1175,12 @@ class DeepseekV4Attention(nn.Module):
             cp_group = self.cp_group
 
             # SWA ring: prepend prev-rank's last sliding_window-1 KVs.
-            # todo zz: double the slide
             kv = swa_ring_kv(kv, cp_group, self.sliding_window)
+            swa_kv_len = kv.shape[2]
 
             # Compressor stage-1 + stage-2 (CSA/HCA layers only).
             if self.compressor is not None:
-                compressed_kv_full, block_bias = self.compressor(
+                compressed_kv_full, block_bias, compressed_topk = self.compressor(
                     hidden_states,
                     q_residual,
                     position_ids,
@@ -751,21 +1191,31 @@ class DeepseekV4Attention(nn.Module):
                 )
                 kv = torch.cat([kv, compressed_kv_full], dim=2)
 
-            assert attention_mask is not None, (
-                "CP path expects model.forward to build the SWA mask"
-            )
-
-        # The compressor path concatenates extra entries onto the KV axis after the
-        # standard sliding-window cache update, so a tensor `attention_mask` (built
-        # for the pre-concat KV length) needs to be extended to cover them. The
-        # compressor returns a `block_bias` carrying per-query causality + indexer
-        # validity over those new slots — cat it in instead of zero-padding (which
-        # would let every query see every compressed slot).
-        if isinstance(attention_mask, torch.Tensor) and kv.shape[2] > attention_mask.shape[-1]:
-            if block_bias is not None:
-                attention_mask = torch.cat([attention_mask, block_bias.to(attention_mask.dtype)], dim=-1)
-            else:
-                attention_mask = F.pad(attention_mask, (0, kv.shape[2] - attention_mask.shape[-1]), value=0.0)
+        if self.config.attn_backend == 'eager':
+            # The compressor path concatenates extra entries onto the KV axis after the
+            # standard sliding-window cache update, so a tensor `attention_mask` (built
+            # for the pre-concat KV length) needs to be extended to cover them. The
+            # compressor returns a `block_bias` carrying per-query causality + indexer
+            # validity over those new slots — cat it in instead of zero-padding (which
+            # would let every query see every compressed slot).
+            if isinstance(attention_mask, torch.Tensor) and kv.shape[2] > attention_mask.shape[-1]:
+                if block_bias is not None:
+                    attention_mask = torch.cat([attention_mask, block_bias.to(attention_mask.dtype)], dim=-1)
+                else:
+                    attention_mask = F.pad(attention_mask, (0, kv.shape[2] - attention_mask.shape[-1]), value=0.0)
+        else:
+            # fused path: swa_topk holds absolute indices into the sliding-window
+            # KV axis (length `swa_kv_len`); compressor entries were concatenated
+            # right after it, so shift the compressor top-k slots by `swa_kv_len`
+            # (NOT by swa_topk.shape[-1], which is the window size SW != KV length
+            # whenever s_local != SW or a CP rank > 0 carries a ring prefix).
+            assert attention_mask is None
+            if compressed_topk is not None:
+                assert swa_topk.shape[:2] == compressed_topk.shape[:2]
+                topk_len = swa_topk.shape[-1]
+                shifted_topk = torch.where(compressed_topk >= 0, compressed_topk + swa_kv_len, compressed_topk)
+                swa_topk = torch.cat([swa_topk, shifted_topk], dim=-1)
+                assert swa_topk.shape[-1] == topk_len + compressed_topk.shape[-1] and swa_topk.dtype == torch.int32
 
         # Backend dispatch — set by `apply_hp` from policy_config.attn_implementation.
         if self.config.attn_backend == "eager":
@@ -781,27 +1231,47 @@ class DeepseekV4Attention(nn.Module):
             # for i in T.Parallel(h):
             #     sum_exp[i] += T.exp(attn_sink[i] - scores_max[i])
             # ```
-            attention_interface = eager_attention_forward
-        elif self.config.attn_backend == "fused":
-            raise NotImplementedError(
-                "attn_backend='fused' (fused top-k SWA) not yet wired in"
+            attn_output, attn_weights = eager_attention_forward(
+                self,
+                q,
+                kv,
+                kv,
+                attention_mask,
+                dropout=0.0 if not self.training else self.attention_dropout,
+                scaling=self.scaling,
+                sliding_window=self.sliding_window,
+                s_aux=self.sinks,
+                **kwargs,
             )
+        elif self.config.attn_backend == "fused":
+            _fsinks = self.sinks if self.config.amp_fp32 else self.sinks.float()
+            attn_output = sparse_attn_tilelang(
+                rearrange(q, 'B H S D -> B S H D').contiguous(),
+                rearrange(kv, 'B 1 Skv D -> B Skv D').contiguous(),
+                _fsinks,
+                swa_topk,
+                sm_scale=self.scaling,
+            )
+            attn_weights = None
+        elif self.config.attn_backend == "flash_mla":
+            from .kernel.flash_mla_wrapper import sparse_attn_flash_mla
+            _fsinks = self.sinks if self.config.amp_fp32 else self.sinks.float()
+            attn_output = sparse_attn_flash_mla(
+                rearrange(q, 'B H S D -> B S H D').contiguous(),
+                rearrange(kv, 'B 1 Skv D -> B Skv D').contiguous(),
+                _fsinks,
+                swa_topk,
+                sm_scale=self.scaling,
+            )
+            attn_weights = None
+        elif self.config.attn_backend == "eager-topk":
+            from .kernel.eager_topk_attn import eager_topk_attention_forward
+            attn_output = eager_topk_attention_forward(
+                q, kv, self.sinks, swa_topk, sm_scale=self.scaling,
+            )
+            attn_weights = None
         else:
             raise ValueError(f"unknown attn_backend: {self.config.attn_backend!r}")
-
-
-        attn_output, attn_weights = attention_interface(
-            self,
-            q,
-            kv,
-            kv,
-            attention_mask,
-            dropout=0.0 if not self.training else self.attention_dropout,
-            scaling=self.scaling,
-            sliding_window=self.sliding_window,
-            s_aux=self.sinks,
-            **kwargs,
-        )
 
         # K=V in V4, so V picked up rope on its trailing rope slice. Apply the conjugate
         # rotation (`-sin`) at the query position to undo it on the rope slice of the
@@ -812,9 +1282,212 @@ class DeepseekV4Attention(nn.Module):
         attn_output = apply_rotary_pos_emb(attn_output.transpose(1, 2), cos, -sin).transpose(1, 2)
 
         grouped = attn_output.reshape(*input_shape, self.config.o_groups, -1)
+        # wo_a's FP8 fake-quant (active when fp4_qat is on) is applied inside
+        # DeepseekV4GroupedLinear.forward via qat_config.
         grouped = self.o_a_proj(grouped).flatten(2)
-        output = self.o_b_proj(grouped)
+        if self.config.fp8_qat:
+            output = fp8_qat_linear(self.o_b_proj, grouped, 128)
+        else:
+            output = self.o_b_proj(grouped)
         return output, attn_weights
+
+
+class DeepseekV4HyperConnection(nn.Module):
+    r"""
+    Manifold-Constrained Hyper-Connections
+    (mHC) (Xie et al., 2026) to strengthen the conventional residual connections between adjacent
+    Transformer blocks
+
+    Owns the learned (`fn`, `base`, `scale`)
+    parameters that turn the incoming `hc_mult` residual streams into collapse / expand
+    weights. The decoder layer instantiates two of these (one for the attention site,
+    one for the mlp site).
+
+    ASCII shape guide — `B` = batch, `S` = seq, `H` = hc_mult, `D` = hidden_size::
+
+              hidden_streams        flatten(2)        RMSNorm-rescale + F.linear(fn)
+         [B, S, H, D]  ──────────►  [B, S, H*D]  ─────────────────────────────────►
+                                                             mix-logits
+                                                             [B, S, (2+H)*H]
+                                                                    │
+                            ┌───────────────────────────────────────┴──────────────────────────────┐
+                            ▼                          ▼                                           ▼
+                        pre logits                post logits                               comb logits
+                        [B, S, H]                 [B, S, H]                                 [B, S, H, H]
+                        × scale[0]                × scale[1]                                × scale[2]
+                        + base[:H]                + base[H:2H]                              + base[2H:]
+                        σ() + eps                 σ() + eps                                 σ() + eps
+                        │                         │                                         │
+                        pre                        post                                     Sinkhorn(iters)
+                        (stream collapse weights)  (block-output placement)                 row/col normalise
+                                                                                            │
+                                                                                            comb
+                                                                                            (stream mixer)
+    """
+
+    def __init__(self, config: DeepseekV4Config):
+        super().__init__()
+        self.hc_mult = config.hc_mult
+        self.hc_sinkhorn_iters = config.hc_sinkhorn_iters
+        self.hc_eps = config.hc_eps
+        self.input_norm = DeepseekV4UnweightedRMSNorm(eps=config.rms_norm_eps)
+        mix = (2 + self.hc_mult) * self.hc_mult
+        self.fn = nn.Parameter(torch.empty(mix, self.hc_mult * config.hidden_size))
+        self.base = nn.Parameter(torch.empty(mix))
+        # 3 = number of outputs from the mHC mapping: `pre` (input projection
+        # weights), `post` (sublayer output projection weights), `comb` (the
+        # H×H residual combine matrix that gets Sinkhorn-projected onto the
+        # doubly-stochastic manifold). Each output gets its own learned scale.
+        self.scale = nn.Parameter(torch.empty(3))
+
+    @compile_dynamic_dims(dynamic_dims={"hidden_streams": 1}, fullgraph=True)
+    def forward(self, hidden_streams: torch.Tensor, norm: DeepseekV4RMSNorm) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        r"""
+        Compute `pre`, `post`, `comb` from the mHC mapping (paper §2.2 eq. 8).
+        `comb` is projected onto the doubly-stochastic manifold via Sinkhorn-
+        Knopp: starting from the sigmoid-positive matrix, alternate row and
+        column normalisation for `hc_sinkhorn_iters` steps. `pre` then collapses
+        the `hc_mult` parallel streams into a single sequence (input projection
+        into the sublayer); `post` and `comb` are returned for the caller to
+        apply on the sublayer output.
+        """
+        hc = self.hc_mult
+        flat = self.input_norm(hidden_streams.flatten(start_dim=2).float())
+        pre_w, post_w, comb_w = F.linear(flat, self.fn.float()).split([hc, hc, hc * hc], dim=-1)
+        pre_b, post_b, comb_b = self.base.split([hc, hc, hc * hc])
+        pre_scale, post_scale, comb_scale = self.scale.unbind(0)
+
+        pre = torch.sigmoid(pre_w * pre_scale + pre_b) + self.hc_eps
+        post = 2 * torch.sigmoid(post_w * post_scale + post_b)
+        comb_logits = comb_w.view(*comb_w.shape[:-1], hc, hc) * comb_scale + comb_b.view(hc, hc)
+        comb = torch.softmax(comb_logits, dim=-1) + self.hc_eps
+        comb = comb / (comb.sum(dim=-2, keepdim=True) + self.hc_eps)
+        for _ in range(self.hc_sinkhorn_iters - 1):
+            comb = comb / (comb.sum(dim=-1, keepdim=True) + self.hc_eps)
+            comb = comb / (comb.sum(dim=-2, keepdim=True) + self.hc_eps)
+        # Collapse the `hc_mult` parallel streams down to a single sequence using
+        # the `pre` weights: one weighted sum across the stream axis, ready for
+        # the sublayer (attn / MLP).
+        collapsed = norm((pre.unsqueeze(-1) * hidden_streams).sum(dim=2)).to(hidden_streams.dtype)
+        return post, comb, collapsed
+
+
+class DeepseekV4HyperHead(nn.Module):
+    """Final HC-stream collapse; used by `DeepseekV4Model` before the shared RMSNorm."""
+
+    def __init__(self, config: DeepseekV4Config):
+        super().__init__()
+        self.hc_mult = config.hc_mult
+        self.input_norm = DeepseekV4UnweightedRMSNorm(eps=config.rms_norm_eps)
+        self.eps = config.hc_eps
+        self.hc_fn = nn.Parameter(torch.empty(self.hc_mult, self.hc_mult * config.hidden_size))
+        self.hc_base = nn.Parameter(torch.empty(self.hc_mult))
+        self.hc_scale = nn.Parameter(torch.empty(1))
+
+    @compile_dynamic_dims(dynamic_dims={"x": 1}, fullgraph=True)
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        flat = self.input_norm(x.flatten(2).float())
+        mixes = F.linear(flat, self.hc_fn.float())
+        pre = torch.sigmoid(mixes * self.hc_scale.float() + self.hc_base.float()) + self.eps
+        return (pre.unsqueeze(-1) * x).sum(dim=2).to(x.dtype)
+
+
+class DeepseekV4MLP(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.config = config
+        self.hidden_size = config.hidden_size
+        self.intermediate_size = config.intermediate_size
+        self.gate_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=config.mlp_bias)
+        self.up_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=config.mlp_bias)
+        self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=config.mlp_bias)
+        self.act_fn = ACT2FN[config.hidden_act]
+
+    @compile_dynamic_dims(dynamic_dims={"x": 1}, fullgraph=True)
+    def _gate_up(self, x, gate_w, up_w):
+        dtype = x.dtype
+        limit = self.config.swiglu_limit
+        gate = F.linear(x, gate_w, self.gate_proj.bias).float()
+        up = F.linear(x, up_w, self.up_proj.bias).float()
+        if limit > 0:
+            gate = gate.clamp(max=limit)
+            up = up.clamp(min=-limit, max=limit)
+        return (self.act_fn(gate) * up).to(dtype)
+
+    def forward(self, x):
+        dtype = x.dtype
+        gate_w = self.gate_proj.weight
+        up_w = self.up_proj.weight
+        down_w = self.down_proj.weight
+        # Shared-experts weight QAT: simulate FP8 quantization noise on
+        # shared expert weights (matching sglang FP8 weight quantization).
+        # NOTE: deepseek v4 shared experts weights dtype is fp8, not `float4_e2m1fn`.
+        if self.config.fp8_qat:
+            gate_w = fp8_simulate_qat_128x128(gate_w)
+            up_w = fp8_simulate_qat_128x128(up_w)
+            down_w = fp8_simulate_qat_128x128(down_w)
+            x = fp8_simulate_qat(x, 128)
+        intermediate = self._gate_up(x, gate_w, up_w)
+        if self.config.fp8_qat:
+            intermediate = fp8_simulate_qat(intermediate, 128)
+        return F.linear(intermediate, down_w, self.down_proj.bias)
+
+
+class _EmptyExpertsWithGrad(torch.autograd.Function):
+    """S=0 expert stub that keeps params and routing weights in the autograd graph.
+
+    ``grouped_mm`` does not touch weights when there are no tokens. Without this
+    Function, empty ranks would (1) leave expert params out of the graph so
+    FSDP2 may not materialize zero grads, and (2) leave ``top_k_weights`` out
+    of the graph so dispatch-weight ``AllToAllUneven.backward`` is skipped —
+    desyncing ``mesh_ep`` collectives vs non-empty ranks under activation
+    checkpointing.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        hidden_states: torch.Tensor,
+        gate_up_proj: torch.Tensor,
+        down_proj: torch.Tensor,
+        top_k_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        ctx.gate_up_shape = gate_up_proj.shape
+        ctx.down_shape = down_proj.shape
+        ctx.gate_up_dtype = gate_up_proj.dtype
+        ctx.gate_up_device = gate_up_proj.device
+        ctx.down_dtype = down_proj.dtype
+        ctx.down_device = down_proj.device
+        ctx.weight_shape = top_k_weights.shape
+        ctx.weight_dtype = top_k_weights.dtype
+        ctx.weight_device = top_k_weights.device
+        return torch.zeros(
+            hidden_states.shape,
+            dtype=hidden_states.dtype,
+            device=hidden_states.device,
+        )
+
+    @staticmethod
+    def backward(
+        ctx,
+        grad_output: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        gate_up_grad = torch.zeros(
+            ctx.gate_up_shape,
+            dtype=ctx.gate_up_dtype,
+            device=ctx.gate_up_device,
+        )
+        down_grad = torch.zeros(
+            ctx.down_shape,
+            dtype=ctx.down_dtype,
+            device=ctx.down_device,
+        )
+        weight_grad = torch.zeros(
+            ctx.weight_shape,
+            dtype=ctx.weight_dtype,
+            device=ctx.weight_device,
+        )
+        return grad_output, gate_up_grad, down_grad, weight_grad
 
 
 class DeepseekV4Experts(nn.Module):
@@ -837,6 +1510,7 @@ class DeepseekV4Experts(nn.Module):
 
     def __init__(self, config: DeepseekV4Config):
         super().__init__()
+        self.config = config
         self.num_experts = config.num_local_experts
         self.hidden_dim = config.hidden_size
         self.intermediate_dim = config.intermediate_size
@@ -851,6 +1525,7 @@ class DeepseekV4Experts(nn.Module):
         self.ep_rank = 0
         self.ep_group: Optional[dist.ProcessGroup] = None
         self.num_local_experts = self.num_experts
+        self.fp8_grouped_linear : MyTeGroupedLinearFp8 | None = None
 
     def forward(
         self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
@@ -875,11 +1550,28 @@ class DeepseekV4Experts(nn.Module):
         Tensor, shape ``[N, H]``
             Sum of weighted expert outputs over the top-k slots, ready to be
             added to the shared-experts output by :class:`DeepseekV4SparseMoeBlock`.
+
+        TODO：
+        可能的优化：
+        1. 上一个 MegaMoE
+        2. 先量化再通信
         """
         assert self.ep_group is not None, (
             "DeepseekV4Experts.forward requires ep_group; "
             "did you forget to call apply_hp(model, ep_2d_mesh)?"
         )
+        if self.config.ep_backend == "eager":
+            return self._forward_eager(hidden_states, top_k_index, top_k_weights)
+        if self.config.ep_backend == "deepep":
+            return self._forward_deepep(hidden_states, top_k_index, top_k_weights)
+        raise ValueError(f"unknown ep_backend: {self.config.ep_backend}")
+
+    def _forward_eager(
+        self,
+        hidden_states: torch.Tensor,
+        top_k_index: torch.Tensor,
+        top_k_weights: torch.Tensor,
+    ) -> torch.Tensor:
         N, H = hidden_states.shape
         num_top_k = top_k_index.size(-1)
 
@@ -917,7 +1609,37 @@ class DeepseekV4Experts(nn.Module):
         # 7) Un-permute and sum across top-k slots.
         inv_order = torch.argsort(order)
         back = back[inv_order]                          # [N*K, H]
-        return back.view(N, num_top_k, H).sum(dim=1)    # [N, H]
+        return back.view(N, num_top_k, H).sum(dim=1, dtype=torch.float32)  # [N, H]
+
+    def _forward_deepep(
+        self,
+        hidden_states: torch.Tensor,
+        top_k_index: torch.Tensor,
+        top_k_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        N, H = hidden_states.shape
+        recv_x, recv_expert, recv_weight, _, handle = fused_dispatch(
+            hidden_states,
+            top_k_index,
+            top_k_weights,
+            self.num_experts,
+            self.ep_group,
+        )
+        valid = recv_expert >= 0
+        row_idx, slot_idx = valid.nonzero(as_tuple=True)
+        recv_out = torch.zeros(
+            recv_x.shape[0],
+            H,
+            dtype=torch.float32,
+            device=recv_x.device,
+        )
+        # Always call fwd_gmm: empty row_idx is S=0 and must keep params/weights in graph.
+        local_expert_id = recv_expert[row_idx, slot_idx]
+        local_weight = recv_weight[row_idx, slot_idx]
+        expanded_x = recv_x.index_select(0, row_idx)
+        expanded_out = self.fwd_gmm(expanded_x, local_expert_id, local_weight)
+        recv_out.index_add_(0, row_idx, expanded_out.float())
+        return fused_combine(recv_out.to(recv_x.dtype), self.ep_group, handle).view(N, H).float()
 
     def fwd_gmm(
         self,
@@ -949,6 +1671,14 @@ class DeepseekV4Experts(nn.Module):
         """
         device = hidden_states.device
         num_tokens, hidden_dim = hidden_states.shape
+        if num_tokens == 0:
+            # S=0: keep expert params (FSDP) and top_k_weights (EP a2a bwd) in graph.
+            return _EmptyExpertsWithGrad.apply(
+                hidden_states,
+                self.gate_up_proj,
+                self.down_proj,
+                top_k_weights,
+            )
 
         # Sort by local expert id for grouped processing.
         expert_ids_g, perm = torch.sort(local_expert_id)
@@ -964,25 +1694,55 @@ class DeepseekV4Experts(nn.Module):
         )
         offsets = torch.cumsum(tokens_per_expert, dim=0, dtype=torch.int32)
 
+        gate_up_w = self.gate_up_proj
+        down_w = self.down_proj
+        if self.config.fp4_qat:
+            gate_up_w = fp4_simulate_qat(gate_up_w)
+            down_w = fp4_simulate_qat(down_w)
+            x_g = fp8_simulate_qat(x_g, 128)
+        elif self.config.fp8_qat:
+            # vllm / sglang MoE FP8 block (128, 128)
+            gate_up_w = fp8_simulate_qat_128x128(gate_up_w)
+            down_w = fp8_simulate_qat_128x128(down_w)
+            x_g = fp8_simulate_qat(x_g, 128)
+
         # Up projection (gate||up packed): [S, 2I]
-        proj_out = _grouped_linear(
-            x_g.to(self.gate_up_proj.dtype),
-            self.gate_up_proj,
-            offsets,
-            bias=None,
-            is_transposed=False,
-        )
+        if self.config.fp8:
+            m_splits = tokens_per_expert.tolist()
+            proj_out = self.fp8_grouped_linear(
+                x_g.to(gate_up_w.dtype),
+                gate_up_w,
+                m_splits,
+            )
+        else:
+            proj_out = _grouped_linear(
+                x_g.to(gate_up_w.dtype),
+                gate_up_w,
+                offsets,
+                bias=None,
+                is_transposed=False,
+            )
         # Apply swiglu_limit clamp + SiLU on gate, clamp on up, then gate*up.
         proj_out = self._apply_gate(proj_out)            # [S, I]
 
+        if self.config.fp4_qat or self.config.fp8_qat:
+            proj_out = fp8_simulate_qat(proj_out, 128)
+
         # Down projection: [S, H]
-        proj_out = _grouped_linear(
-            proj_out.to(self.down_proj.dtype),
-            self.down_proj,
-            offsets,
-            bias=None,
-            is_transposed=False,
-        )
+        if self.config.fp8:
+            proj_out = self.fp8_grouped_linear(
+                proj_out.to(down_w.dtype),
+                down_w,
+                m_splits,
+            )
+        else:
+            proj_out = _grouped_linear(
+                proj_out.to(down_w.dtype),
+                down_w,
+                offsets,
+                bias=None,
+                is_transposed=False,
+            )
 
         weighted = proj_out * weights_g.unsqueeze(-1)    # [S, H]
 
@@ -992,6 +1752,7 @@ class DeepseekV4Experts(nn.Module):
         inv_perm[perm] = torch.arange(perm.size(0), device=device)
         return weighted[inv_perm].view(num_tokens, hidden_dim).to(hidden_states.dtype)
 
+    @compile_dynamic_dims(dynamic_dims={"gate_up": 0}, fullgraph=True)
     def _apply_gate(self, gate_up: torch.Tensor) -> torch.Tensor:
         """SwiGLU with V4-Flash's symmetric clamp on up and one-sided clamp on gate.
 
@@ -999,7 +1760,7 @@ class DeepseekV4Experts(nn.Module):
         clamp values come from ``config.swiglu_limit`` and are essential to
         match the DSV4-Flash reference numerics; do not drop or simplify.
         """
-        gate, up = gate_up.chunk(2, dim=-1)
+        gate, up = gate_up.float().chunk(2, dim=-1)
         gate = gate.clamp(max=self.limit)
         up = up.clamp(min=-self.limit, max=self.limit)
         return self.act_fn(gate) * up
@@ -1008,6 +1769,7 @@ class DeepseekV4Experts(nn.Module):
 class DeepseekV4TopKRouter(nn.Module):
     def __init__(self, config: DeepseekV4Config):
         super().__init__()
+        self.config = config
         self.top_k = config.num_experts_per_tok
         self.num_experts = config.num_local_experts
         self.hidden_dim = config.hidden_size
@@ -1018,12 +1780,34 @@ class DeepseekV4TopKRouter(nn.Module):
         # Set by enable_router_replay / router_replay_ctx; None means normal top-k.
         self.router_replay: "RouterReplay | None" = None  # noqa: F821
 
-    def forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    @compile_dynamic_dims(dynamic_dims={"hidden_states": 1}, fullgraph=True)
+    def _compute_scores(self, hidden_states: torch.Tensor):
         flat = hidden_states.reshape(-1, self.hidden_dim)
-        logits = F.linear(flat, self.weight)
+        logits = F.linear(flat.float(), self.weight.float())
         scores = self.score_fn(logits)
+        return logits, scores
+
+    @compile_dynamic_dims(dynamic_dims={"scores": 0, "indices": 0}, fullgraph=True)
+    def _compute_weights(self, scores, indices):
+        weights = scores.gather(1, indices)
+        weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
+        return weights * self.routed_scaling_factor
+
+    def forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        logits, scores = self._compute_scores(hidden_states)
         rr = self.router_replay
-        if rr is None:
+        if self.config.moe_router_force_load_balancing:
+            # Benchmark-only: uniform-ish expert load via random unique top-k.
+            assert rr is None, (
+                "moe_router_force_load_balancing and router_replay are mutually exclusive"
+            )
+            indices = torch.topk(
+                torch.randn(scores.shape, device=scores.device, dtype=scores.dtype),
+                self.top_k,
+                dim=-1,
+                sorted=False,
+            ).indices
+        elif rr is None:
             indices = torch.topk(
                 scores + self.e_score_correction_bias, self.top_k, dim=-1, sorted=False
             ).indices
@@ -1040,6 +1824,37 @@ class DeepseekV4TopKRouter(nn.Module):
             assert indices.dtype == torch.int64, (
                 f"replay indices dtype {indices.dtype} != torch.int64"
             )
+        weights = self._compute_weights(scores, indices)
+        return logits, weights, indices
+
+
+class DeepseekV4HashRouter(nn.Module):
+    r"""
+    Hash routing for the first `mlp_layer_types == "hash_moe"` MoE layers (paper
+    §2.1). Expert selection is determined by a fixed `tid2eid[input_ids]` lookup —
+    a frozen token-id → expert-id table — instead of a learned argmax. The learned
+    gate `weight` still produces the per-expert scores that weight the selected
+    experts' activations; only the *which-experts* selection is static.
+    """
+
+    def __init__(self, config: DeepseekV4Config):
+        super().__init__()
+        self.top_k = config.num_experts_per_tok
+        self.num_experts = config.num_local_experts
+        self.hidden_dim = config.hidden_size
+        self.weight = nn.Parameter(torch.empty(self.num_experts, self.hidden_dim))
+        self.score_fn = ACT2FN[config.scoring_func]
+        self.routed_scaling_factor = config.routed_scaling_factor
+        self.register_buffer("tid2eid", torch.zeros(config.vocab_size, self.top_k, dtype=torch.long), persistent=True)
+
+    @compile_dynamic_dims(dynamic_dims={"hidden_states": 1, "input_ids": 1}, fullgraph=True)
+    def forward(
+        self, hidden_states: torch.Tensor, input_ids: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        flat = hidden_states.reshape(-1, self.hidden_dim)
+        logits = F.linear(flat.float(), self.weight.float())
+        scores = self.score_fn(logits)
+        indices = self.tid2eid[input_ids.reshape(-1)].long()
         weights = scores.gather(1, indices)
         weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
         return logits, weights * self.routed_scaling_factor, indices
@@ -1062,7 +1877,8 @@ class DeepseekV4SparseMoeBlock(nn.Module):
         else:
             _, weights, indices = self.gate(hidden_states)
         routed = self.experts(flat, indices, weights).view(batch, seq_len, hidden_dim)
-        return routed + self.shared_experts(residual)
+        se_out = self.shared_experts(residual)
+        return (routed + se_out).to(hidden_states.dtype)
 
 
 class DeepseekV4DecoderLayer(GradientCheckpointingLayer):
@@ -1101,28 +1917,24 @@ class DeepseekV4DecoderLayer(GradientCheckpointingLayer):
             assert hidden_states.shape[0] == 1
 
         # hidden_states throughout: [B, S, hc_mult, hidden].
-        # `post` / `comb` come out of the HC modules in fp32 (Sinkhorn projection runs
-        # in float); the .to(dtype) puts everything back to the input dtype before mixing
-        # so both sites stay consistent with `hidden_states`'s entry dtype.
+        # `post` / `comb` come out of the HC modules in fp32 (Sinkhorn projection runs in float);
         # comb is consumed transposed: indexed as sum_j comb[j, k] * residual[j, d]
         # (sum over the FIRST hc axis), equivalent to comb.T @ residual. Sinkhorn
         # produces a doubly-stochastic but non-symmetric matrix, so the direction matters.
-        dtype = hidden_states.dtype
-        post, comb, collapsed = self.attn_hc(hidden_states)
+
+        # NOTE: DeepseekV4HyperConnection 单独 fully_shard，有 FSDP hooks
+        # 不能 compile 到它的 __call__，需要把 norm 传进去 compile forward
+        post, comb, collapsed = self.attn_hc(hidden_states, self.input_layernorm)
         attn_output, _ = self.self_attn(
-            self.input_layernorm(collapsed),
+            collapsed,
             packed_seq_params=packed_seq_params,
             **kwargs,
         )
-        hidden_states = post.to(dtype).unsqueeze(-1) * attn_output.unsqueeze(-2) + torch.matmul(
-            comb.to(dtype).transpose(-1, -2), hidden_states
-        )
+        hidden_states = hc_post(attn_output, hidden_states, post, comb)
 
-        post, comb, collapsed = self.ffn_hc(hidden_states)
-        mlp_output = self.mlp(self.post_attention_layernorm(collapsed), input_ids=input_ids)
-        return post.to(dtype).unsqueeze(-1) * mlp_output.unsqueeze(-2) + torch.matmul(
-            comb.to(dtype).transpose(-1, -2), hidden_states
-        )
+        post, comb, collapsed = self.ffn_hc(hidden_states, self.post_attention_layernorm)
+        mlp_output = self.mlp(collapsed, input_ids=input_ids)
+        return hc_post(mlp_output, hidden_states, post, comb)
 
 
 @auto_docstring
@@ -1132,32 +1944,9 @@ class DeepseekV4PreTrainedModel(PreTrainedModel):
     supports_gradient_checkpointing = True
     _no_split_modules = ["DeepseekV4DecoderLayer"]
     _skip_keys_device_placement = ["past_key_values"]
-    # V4 ships eager-only. The non-eager backends are off for the following reasons:
-    #
-    #   * FlashAttention 2 / 3 cap the head dim at 256; V4's `head_dim=512`
-    #     (V4-Flash and V4-Pro both) is structurally incompatible — `flash_attention_2`
-    #     and the `kernels-community/vllm-flash-attn3` kernel both fail with
-    #     `RuntimeError: FlashAttention forward only supports head dimension at most
-    #     256`. FA4 has the same 256 cap, so it's off too.
-    #   * SDPA: torch's SDPA kernel doesn't carry the per-head learnable sink term V4
-    #     inherits from gpt-oss-style attention.
-    #   * FlexAttention: V4 attention concatenates compressor entries onto the KV
-    #     axis *inside* the attention block, after the model-level mask was built,
-    #     so the resulting KV length doesn't match the BlockMask's `kv_len`.
-    #     BlockMask has no runtime resize, and rebuilding it per-block would require
-    #     teaching the compressor's variable output count to a `mask_mod` — not
-    #     worth it for a path the compressor already owns its own causality
-    #     bookkeeping for.
     _supports_flash_attn = False
     _supports_sdpa = False
     _supports_flex_attn = False
-    # The compressor's rolling-window buffer / compressed-entries / overlap state
-    # lives on the per-layer cache (:class:`DeepseekV4HCACache` /
-    # :class:`DeepseekV4CSACache`) and isn't compatible with :class:`StaticCache`
-    # — that path would hand the compressor a :class:`StaticSlidingWindowLayer`
-    # with no `store_compression_weights` method. Disabling fullgraph compile
-    # keeps generation tests on the dynamic cache build that does dispatch to
-    # V4's own cache layers.
     _can_compile_fullgraph = False
     _supports_attention_backend = True
     _can_record_outputs = {
@@ -1177,12 +1966,20 @@ class DeepseekV4PreTrainedModel(PreTrainedModel):
         "norm",
     ]
     _keys_to_ignore_on_load_unexpected = [r"(^|\.)mtp\..*"]
-    # ``_is_stateful`` opts out of generation modes that need to roll the cache
-    # back across drafts (assisted generation, prompt lookup, contrastive search).
-    # The compressor's running-window state isn't rewindable, so `generate`
-    # raises a clear error early instead of failing deep in the compressor with
-    # a missing-method `AttributeError`.
     _is_stateful = True
+
+    def __init__(self, config: DeepseekV4Config):
+        super().__init__(config)
+        if getattr(config, "fp8_qat", False):
+            assert fp8_simulate_qat is not None and fp8_simulate_qat_128x128 is not None, (
+                "fp8_qat enabled but fp8_simulate_qat / fp8_simulate_qat_128x128 "
+                "unavailable (tilelang/tile_kernels not installed?)"
+            )
+        if getattr(config, "fp4_qat", False):
+            assert fp4_simulate_qat is not None, (
+                "fp4_qat enabled but fp4_simulate_qat unavailable "
+                "(tilelang/tile_kernels not installed?)"
+            )
 
     @torch.no_grad()
     def _init_weights(self, module):
@@ -1219,6 +2016,127 @@ class DeepseekV4PreTrainedModel(PreTrainedModel):
                 init.copy_(getattr(module, f"{layer_type}_original_inv_freq"), curr_inv_freq)
 
 
+def _build_swa_topk(
+    s_local: int,
+    sliding_window: int,
+    cp_rank: int,
+    batch_size: int,
+    packed_seq_params: PackedSeqParams | None,
+    device: torch.device,
+) -> torch.Tensor:
+    """Build ``[B, s_local, W]`` int32 sliding-window KV indices for fused attention.
+
+    Handles both BSHD (``packed_seq_params=None``) and THD
+    (cross-seg positions masked to ``-1``).
+    """
+    assert sliding_window <= s_local
+    ta = torch.arange(s_local, device=device).view(1, -1, 1)
+    tb = torch.arange(sliding_window, device=device).view(1, 1, -1)
+    if cp_rank == 0:
+        tb = tb - (sliding_window - 1)
+    swa_topk = (ta + tb).clamp(min=-1)
+
+    if packed_seq_params is not None:
+        seg_id_q = packed_seq_params.layout.seg_id_per_token
+        seg_id_kv = packed_seq_params.layout.seg_id_per_token_with_prefix
+        safe_idx = swa_topk.clamp(min=0).long()
+        cross_seg = seg_id_q.view(1, -1, 1) != seg_id_kv[safe_idx.view(-1)].view(
+            1, s_local, sliding_window
+        )
+        swa_topk = swa_topk.masked_fill(cross_seg, -1)
+
+    swa_topk = swa_topk.expand(batch_size, -1, -1).int()
+    return swa_topk
+
+
+def _build_attn_mask_or_swa_topk(
+    config,
+    inputs_embeds: torch.Tensor,
+    cp_active: bool,
+    cp_rank: int,
+    attention_mask=None,
+    past_key_values=None,
+    position_ids=None,
+    packed_seq_params: PackedSeqParams | None = None,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Build either a dense causal mask (eager) or SWA topk indices (fused).
+
+    Shared by the backbone ``DeepseekV4Model.forward`` and the MTP path
+    in ``DeepseekV4ForCausalLM.forward``.
+    """
+    causal_mask = None
+    swa_topk = None
+    if config.attn_backend == 'eager':
+        if cp_active:
+            s_local = inputs_embeds.shape[1]
+            assert config.sliding_window <= s_local
+            swa_prefix_len = 0 if cp_rank == 0 else config.sliding_window - 1
+            causal_mask = build_cp_causal_mask(
+                s_local, cp_rank, swa_prefix_len, config.sliding_window,
+                packed_seq_params=packed_seq_params,
+                dtype=inputs_embeds.dtype, device=inputs_embeds.device,
+            )
+        elif isinstance(attention_mask, dict):
+            assert NotImplementedError('not supported')
+        else:
+            causal_mask = create_sliding_window_causal_mask(
+                config=config,
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                past_key_values=past_key_values,
+                position_ids=position_ids,
+            )
+            if packed_seq_params is not None:
+                seg_id = packed_seq_params.layout.seg_id_per_token
+                cross_seg = seg_id.unsqueeze(0) != seg_id.unsqueeze(1)
+                causal_mask = causal_mask.masked_fill(
+                    cross_seg.view(1, 1, *cross_seg.shape), float("-inf"),
+                )
+    else:
+        swa_topk = _build_swa_topk(
+            s_local=inputs_embeds.shape[1],
+            sliding_window=config.sliding_window,
+            cp_rank=cp_rank,
+            batch_size=inputs_embeds.shape[0],
+            packed_seq_params=packed_seq_params,
+            device=inputs_embeds.device,
+        )
+    return causal_mask, swa_topk
+
+
+class DeepseekV4Embedding(nn.Embedding):
+    @override
+    def forward(
+        self,
+        input: torch.Tensor,
+        *,
+        detach_param: bool = False,
+    ) -> torch.Tensor:
+        weight = self.weight.detach() if detach_param else self.weight
+        return F.embedding(
+            input,
+            weight,
+            self.padding_idx,
+            self.max_norm,
+            self.norm_type,
+            self.scale_grad_by_freq,
+            self.sparse,
+        )
+
+
+class DeepseekV4LMHead(nn.Linear):
+    @override
+    def forward(
+        self,
+        input: torch.Tensor,
+        *,
+        detach_param: bool = False,
+    ) -> torch.Tensor:
+        weight = self.weight.detach() if detach_param else self.weight
+        bias = (self.bias.detach() if detach_param else self.bias) if self.bias is not None else None
+        return F.linear(input, weight, bias)
+
+
 @auto_docstring
 class DeepseekV4Model(DeepseekV4PreTrainedModel):
     def __init__(self, config: DeepseekV4Config):
@@ -1226,7 +2144,7 @@ class DeepseekV4Model(DeepseekV4PreTrainedModel):
         self.padding_idx = config.pad_token_id
         self.vocab_size = config.vocab_size
 
-        self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, self.padding_idx)
+        self.embed_tokens = DeepseekV4Embedding(config.vocab_size, config.hidden_size, self.padding_idx)
         self.layers = nn.ModuleList(
             [DeepseekV4DecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
         )
@@ -1264,8 +2182,18 @@ class DeepseekV4Model(DeepseekV4PreTrainedModel):
         *,
         packed_seq_params: PackedSeqParams | None = None,
         return_hc_hidden: bool = False,
+        return_dspark_target_hiddens: bool = False,
         **kwargs: Unpack[TransformersKwargs],
     ) -> MoeModelOutputWithPast:
+        r"""
+        packed_seq_params (`PackedSeqParams`, *optional*):
+            THD-format packing metadata for variable-length sequences in a single batch row.
+        return_hc_hidden (`bool`, *optional*, defaults to `False`):
+            Whether to return the pre-head hyper-connection hidden states for MTP.
+        return_dspark_target_hiddens (`bool`, *optional*, defaults to `False`):
+            Return the mean HC stream after every layer selected by
+            ``config.dspark_target_layer_ids``.
+        """
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
@@ -1291,35 +2219,16 @@ class DeepseekV4Model(DeepseekV4PreTrainedModel):
             # `create_masks_for_generate`; all V4 layer types use the same sliding-window
             # mask, so use the prebuilt one directly. Otherwise build it here.
 
-        if cp_active:
-            # 每层 sliding_window / s_local / cp_rank 一致，mask 一处算好
-            # 分发给所有 attention layer，避免重复算（NUM_LAYERS=4 时浪费
-            # 4 次）。``swa_ring_kv`` 在 rank 0 不送 prefix，rank > 0 送
-            # ``min(sliding_window-1, s_local)``。
-            s_local = inputs_embeds.shape[1]
-            assert self.config.sliding_window <= s_local
-            swa_prefix_len = 0 if self.cp_rank == 0 else self.config.sliding_window - 1
-            causal_mask = build_cp_causal_mask(
-                s_local, self.cp_rank, swa_prefix_len, self.config.sliding_window,
-                packed_seq_params=packed_seq_params,
-                dtype=inputs_embeds.dtype, device=inputs_embeds.device,
-            )
-        elif isinstance(attention_mask, dict):
-            assert NotImplementedError('not supported')
-        else:
-            causal_mask = create_sliding_window_causal_mask(
-                config=self.config,
-                inputs_embeds=inputs_embeds,
-                attention_mask=attention_mask,
-                past_key_values=past_key_values,
-                position_ids=position_ids,
-            )
-            if packed_seq_params is not None:
-                seg_id = packed_seq_params.layout.seg_id_per_token
-                cross_seg = seg_id.unsqueeze(0) != seg_id.unsqueeze(1)
-                causal_mask = causal_mask.masked_fill(
-                    cross_seg.view(1, 1, *cross_seg.shape), float("-inf"),
-                )
+        causal_mask, swa_topk = _build_attn_mask_or_swa_topk(
+            config=self.config,
+            inputs_embeds=inputs_embeds,
+            cp_active=cp_active,
+            cp_rank=self.cp_rank,
+            attention_mask=attention_mask,
+            past_key_values=past_key_values,
+            position_ids=position_ids,
+            packed_seq_params=packed_seq_params,
+        )
 
         hidden_states = inputs_embeds.unsqueeze(2).expand(-1, -1, self.config.hc_mult, -1).contiguous()
         position_embeddings = {
@@ -1327,25 +2236,41 @@ class DeepseekV4Model(DeepseekV4PreTrainedModel):
             "compress": self.rotary_emb(inputs_embeds, position_ids=position_ids, layer_type="compress"),
         }
 
-        for layer in self.layers:
+        dspark_target_hiddens = []
+        for layer_idx, layer in enumerate(self.layers):
             hidden_states = layer(
                 hidden_states,
                 position_embeddings=position_embeddings,
                 position_ids=position_ids,
                 attention_mask=causal_mask,
+                swa_topk=swa_topk,
                 input_ids=input_ids,
                 past_key_values=past_key_values,
                 packed_seq_params=packed_seq_params,
                 **kwargs,
             )
+            if (
+                return_dspark_target_hiddens
+                and layer_idx in self.config.dspark_target_layer_ids
+            ):
+                dspark_target_hiddens.append(hidden_states.mean(dim=2).detach())
 
         mtp_hc_hidden = hidden_states if return_hc_hidden else None
+        # sglang does not fuse hc_head with norm, pass in bf16 here
         hidden_states = self.norm(self.hc_head(hidden_states))
         outputs = MoeModelOutputWithPast(
             last_hidden_state=hidden_states, past_key_values=return_cache
         )
         if mtp_hc_hidden is not None:
             outputs.mtp_hc_hidden = mtp_hc_hidden
+        if return_dspark_target_hiddens:
+            assert len(dspark_target_hiddens) == len(
+                self.config.dspark_target_layer_ids
+            )
+            outputs.dspark_target_hidden_states = torch.cat(
+                dspark_target_hiddens,
+                dim=-1,
+            )
         return outputs
 
 
@@ -1359,11 +2284,12 @@ class DeepseekV4ForCausalLM(DeepseekV4PreTrainedModel, GenerationMixin, HpModule
         # Default for paths bypassing apply_hp; apply_hp overrides.
         super().__init__(config)
         # prevent circular import
+        from .dspark import DeepseekV4DSparkModule
         from .mtp import DeepseekV4MTPConfig, DeepseekV4MTPModule
 
         self.model = DeepseekV4Model(config)
         self.vocab_size = config.vocab_size
-        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        self.lm_head = DeepseekV4LMHead(config.hidden_size, config.vocab_size, bias=False)
         self.router_aux_loss_coef = config.router_aux_loss_coef
         self.num_experts = config.num_local_experts
         self.num_experts_per_tok = config.num_experts_per_tok
@@ -1372,10 +2298,24 @@ class DeepseekV4ForCausalLM(DeepseekV4PreTrainedModel, GenerationMixin, HpModule
             num_layers=config.num_nextn_predict_layers,
             loss_scaling_factor=self.mtp_loss_scaling_factor,
         )
-        self.mtp = (
-            DeepseekV4MTPModule(config, self.mtp_config, rotary_emb=self.model.rotary_emb)
-            if self.mtp_config.enabled else None
+        self.dspark_enabled = (
+            "dspark_num_layers" in config.to_dict()
+            and config.dspark_num_layers > 0
         )
+        if self.dspark_enabled:
+            self.mtp = DeepseekV4DSparkModule(
+                config,
+                rotary_emb=self.model.rotary_emb,
+            )
+        elif self.mtp_config.enabled:
+            self.mtp = DeepseekV4MTPModule(
+                config,
+                self.mtp_config,
+                rotary_emb=self.model.rotary_emb,
+            )
+        else:
+            self.mtp = None
+        self._mtp_training_enabled = True
         if self.mtp is not None:
             # MTP-enabled training/load should not silently ignore mtp.* keys.
             self._keys_to_ignore_on_load_unexpected = []
@@ -1398,6 +2338,7 @@ class DeepseekV4ForCausalLM(DeepseekV4PreTrainedModel, GenerationMixin, HpModule
         logits_to_keep: int | torch.Tensor = 0,
         *,
         packed_seq_params: PackedSeqParams | None = None,
+        dspark_batch=None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> MoeCausalLMOutputWithPast:
         r"""
@@ -1405,6 +2346,11 @@ class DeepseekV4ForCausalLM(DeepseekV4PreTrainedModel, GenerationMixin, HpModule
             Labels for computing the masked language modeling loss. Indices should either be in `[0, ...,
             config.vocab_size]` or -100 (see `input_ids` docstring). Tokens with indices set to `-100` are ignored
             (masked), the loss is only computed for the tokens with labels in `[0, ..., config.vocab_size]`.
+
+        packed_seq_params (`PackedSeqParams`, *optional*):
+            THD-format packing metadata for variable-length sequences in a single batch row.
+        dspark_batch (`DSparkBatch`, *optional*):
+            Shifted-label anchor metadata prepared once by the FSDP2 train step.
 
         Example:
 
@@ -1428,8 +2374,16 @@ class DeepseekV4ForCausalLM(DeepseekV4PreTrainedModel, GenerationMixin, HpModule
         )
 
         # decoder outputs consists of (dec_features, layer_state, dec_hidden, dec_attn)
-        use_mtp = self.mtp is not None and self.training
-        outputs: MoeModelOutputWithPast = self.model(
+        # NOTE There is a naming issue here in transformers: this is not an attention mask [b, s, s],
+        # but it's actually a padding mask [b, s].
+        use_dspark = self.dspark_enabled and dspark_batch is not None
+        use_mtp = (
+            self.mtp is not None
+            and self.training
+            and self._mtp_training_enabled
+            and not use_dspark
+        )
+        model_kwargs = dict(
             input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
@@ -1437,10 +2391,12 @@ class DeepseekV4ForCausalLM(DeepseekV4PreTrainedModel, GenerationMixin, HpModule
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
             return_hc_hidden=use_mtp,
+            return_dspark_target_hiddens=use_dspark,
             output_router_logits=output_router_logits,
             packed_seq_params=packed_seq_params,
             **kwargs,
         )
+        outputs: MoeModelOutputWithPast = self.model(**model_kwargs)
 
         hidden_states = outputs.last_hidden_state
         # Only compute necessary logits, and do not upcast them to float if we are not computing the loss
@@ -1451,6 +2407,7 @@ class DeepseekV4ForCausalLM(DeepseekV4PreTrainedModel, GenerationMixin, HpModule
         if labels is not None:
             loss = self.loss_function(logits, labels, self.vocab_size, **kwargs)
 
+        # not used, see `moe_balance_loss_coef` in `training_config.py` for more details.
         aux_loss = None
         if output_router_logits:
             aux_loss = load_balancing_loss_func(
@@ -1463,51 +2420,52 @@ class DeepseekV4ForCausalLM(DeepseekV4PreTrainedModel, GenerationMixin, HpModule
                 loss += self.router_aux_loss_coef * aux_loss.to(loss.device)  # make sure to reside in the same device
 
         mtp_per_depth_h = None
+        dspark_output = None
+        if use_dspark:
+            assert input_ids is not None
+            assert position_ids is not None
+            assert dspark_batch is not None
+            dspark_output = self.mtp(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                target_hidden_states=outputs.dspark_target_hidden_states,
+                target_last_hidden_states=hidden_states.detach(),
+                batch=dspark_batch,
+                embed_tokens=self.model.embed_tokens,
+                lm_head=self.lm_head,
+                packed_seq_params=packed_seq_params,
+                cp_group=self.model.cp_group,
+            )
         if use_mtp:
             assert input_ids is not None, "MTP training path requires input_ids."
             mtp_hc_hidden = outputs.mtp_hc_hidden
             mtp_inputs_embeds = self.model.embed_tokens(input_ids)
-            mtp_position_ids = position_ids
-            if mtp_position_ids is None:
-                mtp_position_ids = torch.arange(
+            position_ids = position_ids
+            if position_ids is None:
+                position_ids = torch.arange(
                     mtp_inputs_embeds.shape[1], device=mtp_inputs_embeds.device
                 ).unsqueeze(0)
-            if isinstance(attention_mask, dict):
-                mtp_causal_mask = next(iter(attention_mask.values()))
-            else:
-                cp_active = self.model.cp_group is not None and self.model.cp_size > 1
-                if cp_active:
-                    if packed_seq_params is not None:
-                        raise NotImplementedError(
-                            "DeepSeek-V4 MTP+CP currently supports only non-packed sequence inputs."
-                        )
-                    s_local = mtp_inputs_embeds.shape[1]
-                    assert self.config.sliding_window <= s_local
-                    swa_prefix_len = 0 if self.model.cp_rank == 0 else self.config.sliding_window - 1
-                    mtp_causal_mask = build_cp_causal_mask(
-                        s_local,
-                        self.model.cp_rank,
-                        swa_prefix_len,
-                        self.config.sliding_window,
-                        packed_seq_params=packed_seq_params,
-                        dtype=mtp_inputs_embeds.dtype,
-                        device=mtp_inputs_embeds.device,
-                    )
-                else:
-                    mtp_causal_mask = create_sliding_window_causal_mask(
-                        config=self.config,
-                        inputs_embeds=mtp_inputs_embeds,
-                        attention_mask=attention_mask,
-                        past_key_values=None,
-                        position_ids=mtp_position_ids,
-                    )
+
+            mtp_cp_active = self.model.cp_group is not None and self.model.cp_size > 1
+            mtp_causal_mask, mtp_swa_topk = _build_attn_mask_or_swa_topk(
+                config=self.config,
+                inputs_embeds=mtp_inputs_embeds,
+                cp_active=mtp_cp_active,
+                cp_rank=self.model.cp_rank,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                packed_seq_params=packed_seq_params,
+            )
+
             mtp_per_depth_h = self.mtp(
                 hidden_states=mtp_hc_hidden,
                 input_ids=input_ids,
                 embed_fn=self.model.embed_tokens,
                 cp_group=self.model.cp_group,
-                position_ids=mtp_position_ids,
+                position_ids=position_ids,
                 attention_mask=mtp_causal_mask,
+                swa_topk=mtp_swa_topk,
+                packed_seq_params=packed_seq_params,
             )
 
         result = MoeCausalLMOutputWithPast(
@@ -1521,6 +2479,7 @@ class DeepseekV4ForCausalLM(DeepseekV4PreTrainedModel, GenerationMixin, HpModule
         )
         result.mtp_per_depth_h = mtp_per_depth_h
         result.mtp_loss_scaling_factor = self.mtp_loss_scaling_factor
+        result.dspark_output = dspark_output
         return result
 
 

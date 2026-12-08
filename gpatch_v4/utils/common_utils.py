@@ -10,6 +10,7 @@ import sys
 import tarfile
 import threading
 import time
+import traceback
 from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime
@@ -18,6 +19,7 @@ from typing import Any, Dict, Optional
 import psutil
 import torch
 
+from gpatch_v4.custom.registry import register_custom_module
 from gpatch_v4.utils.logging_utils import (
     get_default_logger,
     log,
@@ -71,6 +73,11 @@ def clear_memory():
     torch.cuda.synchronize()
     gc.collect()
     torch.cuda.empty_cache()
+
+
+def n_times_clear_memory(n: int = 1):
+    for i in range(n):
+        clear_memory()
 
 
 def get_memory_usage():
@@ -467,17 +474,20 @@ def import_mod_from_path(py_path: str):
     module
     """
     assert py_path is not None and os.path.exists(py_path), f'invalid path {py_path}'
+    import gpatch_v4.custom  # noqa: F401
+
     md5 = hashlib.md5()
     md5.update(py_path.encode('utf-8'))
     new_mod_name = md5.hexdigest()
-    new_mod_name = f'gpatch_v4.custom.{new_mod_name}'
-    if new_mod_name in sys.modules:
-        new_mod = sys.modules[new_mod_name]
+    full_mod_name = f'gpatch_v4.custom.{new_mod_name}'
+    if full_mod_name in sys.modules:
+        new_mod = sys.modules[full_mod_name]
     else:
-        spec = importlib.util.spec_from_file_location(new_mod_name, py_path)
-        assert spec is not None
+        spec = importlib.util.spec_from_file_location(full_mod_name, py_path)
+        assert spec is not None, f"Failed to import module from path: {py_path}"
         new_mod = importlib.util.module_from_spec(spec)
-        sys.modules[new_mod_name] = new_mod
+        sys.modules[full_mod_name] = new_mod
+        register_custom_module(new_mod_name, py_path)
         spec.loader.exec_module(new_mod)
     return new_mod
 
@@ -704,12 +714,15 @@ def safe_import_class(class_path: str) -> Optional[Any]:
     -------
     type or None
     """
-    if can_import_class(class_path):
+    try:
         module_path, class_name = class_path.rsplit(".", 1)
         module = importlib.import_module(module_path)
         cls = getattr(module, class_name)
         return cls
-    else:
+    except (ImportError, ValueError, AttributeError):
+        logging_with_rank_and_datetime(
+            f"Failed to import class '{class_path}'. Original traceback:\n{traceback.format_exc()}"
+        )
         return None
 
 
@@ -776,6 +789,15 @@ def kill_process_tree(parent_pid, include_parent: bool = True, skip_pid: int = N
             itself.send_signal(signal.SIGQUIT)
         except psutil.NoSuchProcess:
             pass
+
+
+class GenerationAborted(RuntimeError):
+    """A generation request was cancelled by ``abort_all_requests``.
+
+    Raised by inference engines instead of failing on the missing logprobs
+    of a cancelled request, so callers can tell a deliberate abort from a
+    real generation failure.
+    """
 
 
 class Envelope:

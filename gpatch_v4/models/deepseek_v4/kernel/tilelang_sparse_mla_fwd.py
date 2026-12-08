@@ -5,9 +5,14 @@
 #   - Single-head KV: kv shape [B, S_kv, D] (no kv_group, no D/D_tail split)
 #   - Index shape: [B, S, topk] (no kv_group dim)
 #   - Output: [B, S, H, D] + LSE [B, S, H]
-import tilelang
 import torch
-from tilelang import language as T
+
+try:
+    import tilelang
+    from tilelang import language as T
+except ImportError:
+    from gfused.fake_tilelang_stub import language_stub as T
+    from gfused.fake_tilelang_stub import tilelang_stub as tilelang
 
 
 @tilelang.jit(
@@ -20,14 +25,12 @@ from tilelang import language as T
 def sparse_mqa_fwd(
     heads,
     dim,
-    topk,
     sm_scale=None,
     block_I=64,
     num_stages=2,
     threads=256,
 ):
     assert dim == tilelang.math.next_power_of_2(dim), f"dim must be power of 2, got {dim}"
-    assert topk % block_I == 0, f"topk ({topk}) must be divisible by block_I ({block_I})"
     if sm_scale is None:
         sm_scale = (1.0 / dim)**0.5 * 1.44269504  # log2(e)
     else:
@@ -36,6 +39,7 @@ def sparse_mqa_fwd(
     batch = T.dynamic("batch")
     seq_len = T.dynamic("seq_len")
     seq_len_kv = T.dynamic("seq_len_kv")
+    topk = T.dynamic("topk", torch.int32)
 
     q_shape = [batch, seq_len, heads, dim]
     kv_shape = [batch, seq_len_kv, dim]
@@ -62,7 +66,7 @@ def sparse_mqa_fwd(
     H_per_block = padded_H if REPLICATE_H == 1 else 64
 
     @T.prim_func
-    def main(
+    def sparse_mqa_fwd_kernel(
         Q: T.Tensor(q_shape, dtype),  # type: ignore
         KV: T.Tensor(kv_shape, dtype),  # type: ignore
         AttnSink: T.Tensor(attn_sink_shape, accum_dtype),  # type: ignore
@@ -146,11 +150,11 @@ def sparse_mqa_fwd(
             T.copy(acc_o, Output[b_i, s_i, H0:H1, :])
             T.copy(sumexp, Lse[b_i, s_i, H0:H1])
 
-    return main
+    return sparse_mqa_fwd_kernel
 
 
 def sparse_mqa_fwd_interface(
-    q, kv, attn_sink, topk_idxs, sm_scale=None, block_I=64, num_stages=2, threads=256
+    q, kv, attn_sink, topk_idxs, sm_scale=None, block_I=16, num_stages=1, threads=256
 ):
     """Forward interface for V4 sparse MQA attention.
 
@@ -166,12 +170,13 @@ def sparse_mqa_fwd_interface(
         lse: [B, S, H] fp32
     """
     assert q.is_contiguous() and kv.is_contiguous() and topk_idxs.is_contiguous()
+    assert attn_sink.dtype == torch.float32, f"attn_sink must be fp32, got {attn_sink.dtype}"
+    assert topk_idxs.dtype == torch.int32, f"topk_idxs must be int32, got {topk_idxs.dtype}"
     batch, seq_len, heads, dim = q.shape
     _, seq_len_kv, kv_dim = kv.shape
     assert kv_dim == dim
     _, _, topk = topk_idxs.shape
 
-    # Pad topk to next multiple of block_I (kernel requires divisibility)
     padded_topk = (topk + block_I - 1) // block_I * block_I
     if padded_topk != topk:
         pad = torch.full(
@@ -181,12 +186,10 @@ def sparse_mqa_fwd_interface(
             dtype=topk_idxs.dtype
         )
         topk_idxs = torch.cat([topk_idxs, pad], dim=-1).contiguous()
-        topk = padded_topk
 
     kernel = sparse_mqa_fwd(
         heads,
         dim,
-        topk,
         sm_scale,
         block_I=block_I,
         num_stages=num_stages,

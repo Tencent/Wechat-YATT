@@ -5,14 +5,23 @@ from typing import Dict
 import ray
 import torch
 import torch.distributed
+from typing_extensions import override
 
 from megatron.core import mpu
 
 from gpatch_v4.core.parallel_state import cpu_barrier, is_last_rank, is_mp_and_cp_head
+from gpatch_v4.core.ppo_feature_store import ppo_step_interval
 from gpatch_v4.core.smart_pad_helper import (
     DPBalanceHelper,
     smart_pad_train_get_reorder_rollout_batches,
 )
+from gpatch_v4.transfer import init_tq_connector
+from gpatch_v4.transfer.sample_hash import (
+    assert_grpo_positional_groups,
+    maybe_dump_tq_sample_hashes,
+)
+from gpatch_v4.transfer.tq_connector import KVBatchMeta
+from gpatch_v4.transfer.transfer_queue_interface import TQInterface
 from gpatch_v4.utils import (
     BroadcastUtils,
     FilterSamplingRegistry,
@@ -28,11 +37,13 @@ from gpatch_v4.utils import (
     logging_memory_usage,
     logging_memory_usage_details,
     logging_rank0,
+    record_engine_lrs,
     record_time_to_metrics,
     reduce_metrics,
     save_data,
     sync_cuda_and_get_time,
 )
+from gpatch_v4.utils.common_utils import compress_ppo_save_train_data
 
 from .grpo_train_actor import GrpoTrainActor
 from .mixin import OnloadManager
@@ -46,6 +57,12 @@ class GrpoAsyncTrainActor(GrpoTrainActor):
     driver-side ``RolloutController``. This actor only handles GPU-bound
     processing on controller-provided rollout shards plus PPO training.
     """
+    @override
+    async def init(self, config):
+        await super().init(config)
+        if config.tq.enable:
+            init_tq_connector(config.tq)
+
     def validated_config(self):
         super().validated_config()
 
@@ -87,6 +104,12 @@ class GrpoAsyncTrainActor(GrpoTrainActor):
             "prev_ppo_step": self.prev_ppo_step,
         }
 
+    def set_training_schedule(self, total_ppo_step: int, ppo_step_per_epoch: int) -> None:
+        if total_ppo_step <= 0 or ppo_step_per_epoch <= 0:
+            raise ValueError(f"invalid training schedule: {total_ppo_step=} {ppo_step_per_epoch=}")
+        self.config.training.total_ppo_step = total_ppo_step
+        self.config.training.ppo_step_per_epoch = ppo_step_per_epoch
+
     def get_overlap_stats(self):
         """Return recorded timestamps for overlap verification (testing purpose).
 
@@ -113,9 +136,9 @@ class GrpoAsyncTrainActor(GrpoTrainActor):
         Parameters
         ----------
         ppo_step : int
-        dp_refs : list[ray.ObjectRef]
-            One ``ObjectRef`` per DP rank, each containing a list of
-            rollout-batch dicts for that rank.
+        dp_refs : list
+            One entry per DP rank: ``Envelope`` of field-major batches, or
+            ``tuple[KVBatchMeta, ...]`` when TransferQueue is enabled.
 
         Returns
         -------
@@ -146,7 +169,28 @@ class GrpoAsyncTrainActor(GrpoTrainActor):
         # Each DP rank picks its own shard
         dp_rank = mpu.get_data_parallel_rank()
         if is_mp_and_cp_head():
-            rbs = ray.get(dp_refs[dp_rank].inner_data)
+            if self.config.tq.enable:
+                #TODO（xiaotaoliu）: 暂时先不让非 head 节点也来读，避免打爆热点节点的带宽。
+                # 后面再看看是否直接每个 rnak 直接 get
+                metas = dp_refs[dp_rank]
+                assert isinstance(metas, tuple)
+                assert all(isinstance(meta, KVBatchMeta) for meta in metas)
+                rbs = TQInterface.restore_kv_batches(metas)
+                if not training_config.dynamic_batch_train:
+                    assert_grpo_positional_groups(
+                        rbs,
+                        training_config.sampling_repeat_n,
+                    )
+                maybe_dump_tq_sample_hashes(
+                    self.config,
+                    rbs,
+                    stage="restore",
+                    ppo_step=ppo_step,
+                    shard=f"dp{dp_rank}",
+                    chunk_size=training_config.sampling_repeat_n,
+                )
+            else:
+                rbs = ray.get(dp_refs[dp_rank].inner_data)
         else:
             num_microbatches = (
                 self.get_num_rollout_micro_batches() * getattr(training_config, "rb_multiplier", 1)
@@ -185,17 +229,23 @@ class GrpoAsyncTrainActor(GrpoTrainActor):
             rebalanced_batches, restore_info = DPBalanceHelper.rebalance_for_compute_log_probs(
                 rollout_batches,
                 samples_per_batch,
-                add_custom_keys=getattr(self.config.task, "add_custom_keys", None),
+                add_custom_keys=self.config.policy.dp_balance_extra_keys,
             )
             origin_rollout_batches = rollout_batches
             rollout_batches = rebalanced_batches
 
         skip_prev = self.config.ppo.skip_prev_logps
         timers("compute_logps", log_level=0).start(barrier=True)
-        ref_logprobs, prev_logprobs = self.policy_engine.compute_log_probs(
-            rollout_batches,
-            compute_pre_logps=not skip_prev,
-        )
+        if self.config.policy.dist_config.dynamic_context_parallel:
+            ref_logprobs, prev_logprobs = self.policy_engine.compute_log_probs_dynamic_cp(
+                rollout_batches,
+                compute_pre_logps=not skip_prev,
+            )
+        else:
+            ref_logprobs, prev_logprobs = self.policy_engine.compute_log_probs(
+                rollout_batches,
+                compute_pre_logps=not skip_prev,
+            )
         cpu_barrier()
         timers("compute_logps").stop()
 
@@ -279,65 +329,92 @@ class GrpoAsyncTrainActor(GrpoTrainActor):
         training_config = self.config.training
 
         timers("process_rollout", log_level=0).start(barrier=True)
-        rollout_batches, metrics = self._process_rollout_from_ref(ppo_step, dp_refs)
-        cpu_barrier()
-        timers("process_rollout").stop()
-
-        rollout_gbs = training_config.rollout_gbs
-        keep_n = training_config.sampling_keep_n
-        rb_m = getattr(training_config, "rb_multiplier", 1)
-
-        expanded_rbs = expand_rollout_batches(rollout_batches)
-        total_samples = rollout_gbs * keep_n * rb_m
-        assert len(expanded_rbs) * mpu.get_data_parallel_world_size() == total_samples
-
-        if getattr(self.config.policy, 'balance_dp_seqlen', False):
-            expanded_rbs = DPBalanceHelper.rebalance_row_batches_for_train(
-                expanded_rbs,
-                add_custom_keys=getattr(self.config.task, "add_custom_keys", None),
-            )
-
-        if self.config.policy.smart_pad_train:
-            num_global_batch = rollout_gbs * keep_n * rb_m // training_config.train_gbs
-            expanded_rbs = smart_pad_train_get_reorder_rollout_batches(
-                expanded_rbs,
-                num_global_batch,
-                training_config.train_gbs // mpu.get_data_parallel_world_size(),
-                training_config.pad_to_mulitiple_of,
-                reorder_seed=ppo_step,
-            )
-
-        timers("train_step", log_level=0).start(barrier=True)
-        if self.require_critic_model():
-            logging_rank0("train value model")
-            with OnloadManager(self.critic_engine, True):
-                for _ in range(training_config.ppo_max_epochs_2):
-                    num_train_global_steps = rollout_gbs * keep_n * rb_m // training_config.train_gbs
-                    ppo_step_iters = get_iterator_k_split_list(expanded_rbs, num_train_global_steps)
-                    _metrics = self.critic_engine.rl_train_value(ppo_step_iters)
-                    extend_value_to_dict(metrics, _metrics)
-                lr = self.critic_engine.step_and_get_lr()
-                metrics["value/lr"] = lr
+        with ppo_step_interval(
+            ppo_step=ppo_step,
+            enabled=self.config.ppo.feature_store_enable,
+        ) as extra_iv:
+            rollout_batches, metrics = self._process_rollout_from_ref(ppo_step, dp_refs)
             cpu_barrier()
-            logging_rank0("train value model done")
+            timers("process_rollout").stop()
 
-        self.policy_engine.onload_optimizer()
-        logging_rank0("train policy model")
-        for _ in range(training_config.ppo_max_epochs_2):
-            if ppo_step >= self.get_critic_model_warmup_step():
-                num_train_global_steps = rollout_gbs * keep_n * rb_m // training_config.train_gbs
-                ppo_step_iters = get_iterator_k_split_list(expanded_rbs, num_train_global_steps)
-                _metrics = self.policy_engine.rl_train_actor(ppo_step_iters)
-                extend_value_to_dict(metrics, _metrics)
-        cpu_barrier()
-        logging_rank0("train policy model done")
-        timers("train_step").stop()
+            rollout_gbs = training_config.rollout_gbs
+            keep_n = training_config.sampling_keep_n
+            rb_m = getattr(training_config, "rb_multiplier", 1)
 
-        lr = self.policy_engine.step_and_get_lr()
-        metrics["policy/lr"] = lr
-        end_time = sync_cuda_and_get_time()
-        metrics["time_perf/total_time"] = end_time - begin_time
+            expanded_rbs = expand_rollout_batches(rollout_batches)
+            total_samples = rollout_gbs * keep_n * rb_m
+            assert len(expanded_rbs) * mpu.get_data_parallel_world_size() == total_samples
+
+            should_dump = training_config.ppo_dump_metrics_interval > 0 and (
+                ppo_step + 1
+            ) % training_config.ppo_dump_metrics_interval == 0
+
+            if getattr(self.config.policy, 'balance_dp_seqlen', False):
+                dp_balance_extra_keys = list(self.config.policy.dp_balance_extra_keys or [])
+                if should_dump:
+                    for k in ("rewards", "rewards_details", "gt_label"):
+                        if k in expanded_rbs[0] and k not in dp_balance_extra_keys:
+                            dp_balance_extra_keys.append(k)
+                expanded_rbs = DPBalanceHelper.rebalance_row_batches_for_train(
+                    expanded_rbs,
+                    add_custom_keys=dp_balance_extra_keys or None,
+                )
+
+            if self.config.policy.smart_pad_train:
+                num_global_batch = rollout_gbs * keep_n * rb_m // training_config.train_gbs
+                expanded_rbs = smart_pad_train_get_reorder_rollout_batches(
+                    expanded_rbs,
+                    num_global_batch,
+                    training_config.train_gbs // mpu.get_data_parallel_world_size(),
+                    training_config.pad_to_mulitiple_of,
+                    reorder_seed=ppo_step,
+                )
+
+            timers("train_step", log_level=0).start(barrier=True)
+            if self.require_critic_model():
+                logging_rank0("train value model")
+                with OnloadManager(self.critic_engine, True):
+                    for _ in range(training_config.ppo_max_epochs_2):
+                        num_train_global_steps = rollout_gbs * keep_n * rb_m // training_config.train_gbs
+                        ppo_step_iters = get_iterator_k_split_list(
+                            expanded_rbs, num_train_global_steps
+                        )
+                        _metrics = self.critic_engine.rl_train_value(ppo_step_iters)
+                        extend_value_to_dict(metrics, _metrics)
+                    record_engine_lrs(metrics, self.critic_engine, "value")
+                cpu_barrier()
+                logging_rank0("train value model done")
+
+            # The policy model may still be offloaded here
+            self.policy_engine.onload_model()
+            self.policy_engine.onload_optimizer()
+            logging_rank0("train policy model")
+            for epoch_idx in range(training_config.ppo_max_epochs_2):
+                if ppo_step >= self.get_critic_model_warmup_step():
+                    num_train_global_steps = (
+                        rollout_gbs * keep_n * rb_m // training_config.train_gbs
+                    )
+                    ppo_step_iters = get_iterator_k_split_list(expanded_rbs, num_train_global_steps)
+                    self.policy_engine.should_dump_metrics = should_dump
+                    _metrics = self.policy_engine.rl_train_actor(ppo_step_iters)
+                    if should_dump:
+                        self._save_dumped_metrics(_metrics, expanded_rbs, ppo_step, epoch_idx)
+                    extend_value_to_dict(metrics, _metrics)
+            cpu_barrier()
+            logging_rank0("train policy model done")
+            timers("train_step").stop()
+
+            if should_dump and torch.distributed.get_rank() == 0:
+                self.compact_thread = compress_ppo_save_train_data(
+                    self.compact_thread, training_config.ppo_dump_metrics_dir
+                )
+
+            record_engine_lrs(metrics, self.policy_engine, "policy")
+            end_time = sync_cuda_and_get_time()
+            metrics["time_perf/total_time"] = end_time - begin_time
+
         output_metrics = reduce_metrics(metrics)
+        self.report_extra_metrics(output_metrics, extra_iv.final_values)
 
         time_log_keys = [
             "process_rollout",

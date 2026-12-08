@@ -19,13 +19,21 @@ from torch import distributed as dist
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 from torch.distributed.tensor import DTensor, Replicate, Shard
 
+from gpatch_v4.core.dynamic_cp import DynamicCPState, bind_dynamic_cp_model
+
 from .checkpoint import _load_checkpoint_hp, _save_checkpoint_hp
-from .mtp import DeepseekV4MTPBlock
+from .fp8_tensor import _FP8_BLOCK_SIZE, Fp8TensorAg, _new_hook_stats
+
+try:
+    from .fp8 import MyTeGroupedLinearFp8
+except ImportError:
+    MyTeGroupedLinearFp8 = None
 
 # pyright: reportAttributeAccessIssue=false, reportArgumentType=false, reportCallIssue=false, reportOperatorIssue=false, reportGeneralTypeIssues=false
 
 __all__ = [
     "apply_hp",
+    "bind_dynamic_cp",
 ]
 
 # ---------------------------------------------------------------------------
@@ -92,6 +100,7 @@ _FP32_KEEP_PER_LAYER_PATHS = (
     "attn_hc",
     "ffn_hc",
     "hc_head",
+    "confidence_head",
     "self_attn._sink_holder",
     "self_attn.compressor._position_bias_holder",
     "self_attn.compressor.indexer._position_bias_holder",
@@ -121,8 +130,17 @@ def apply_hp(
     mp_policy: Optional[MixedPrecisionPolicy] = None,
     cp_mesh: Optional["torch.distributed.device_mesh.DeviceMesh"] = None,
     attn_backend: str = "eager",
+    indexer_backend: str = "eager",
+    ep_backend: str = "eager",
+    deepep_num_sms: int = 24,
     *,
     amp_fp32: bool = True,
+    fp8_qat: bool = False,
+    fp4_qat: bool = False,
+    fp4_qat_indexer: bool = False,
+    fp8: bool = False,
+    fsdp_fp8_gather: bool = False,
+    moe_router_force_load_balancing: bool = False,
 ) -> nn.Module:
     """Shard experts for EP, apply FSDP2, and bind ``clip_grad_norm_`` / ``load_checkpoint_hp`` / ``save_checkpoint_hp``.
 
@@ -158,6 +176,10 @@ def apply_hp(
         fused top-k SWA tilelang kernel and currently raises
         ``NotImplementedError``. Any other value raises ``ValueError``
         at forward time.
+    ep_backend : str, default "eager"
+        Expert dispatch backend. ``"eager"`` keeps the existing
+        ``all_to_all_uneven`` path; ``"deepep"`` uses DeepEP dispatch and
+        combine kernels.
     amp_fp32 : bool, keyword-only, default True
         When True (default), wrap each disk-FP32 leaf (mHC ``attn_hc /
         ffn_hc / hc_head``, ``attn._sink_holder``,
@@ -171,6 +193,33 @@ def apply_hp(
         gets bf16-cast in forward (the modeling ``_Fp32ParamHolder``
         wrappers exist either way; without this flag they are simply
         absorbed into the outer layer/model ``fully_shard``).
+    fp8_qat : bool, keyword-only, default False
+        Enable FP8 activation fake-quantization (QAT). Inserts
+        block-wise E4M3 quantize→dequantize round-trips (STE backward)
+        on KV nope dims, compressor compressed KV nope dims, and
+        indexer query/key nope dims. Simulates inference-time FP8
+        quantization noise so the model learns to be robust.
+    fp4_qat : bool, keyword-only, default False
+        Enable E2M1 1×32 fake-quantization of routed MoE expert weights.
+        When both QAT flags are enabled, this takes priority over
+        ``fp8_qat`` for these weights.
+    fp4_qat_indexer : bool, keyword-only, default False
+        Apply Hadamard rotation and FP4 QAT to the indexer's
+        query and compressed keys. It takes priority over ``fp8_qat`` and is
+        orthogonal to ``fp4_qat`` which only covers expert weights.
+    fp8 : bool, keyword-only, default False
+        Enable TE Float8BlockScaling grouped GEMMs for routed MoE expert
+        ``gate_up`` / ``down`` weights. FSDP still all-gathers bf16
+        unless ``fsdp_fp8_gather`` is also True. Incompatible with
+        ``fp8_qat`` and ``fp4_qat``.
+    fsdp_fp8_gather : bool, keyword-only, default False
+        Wrap routed expert weights in :class:`Fp8TensorAg` so FSDP
+        all-gathers FP8+E8M0 (TE consumes ``Fp8TensorTrain`` directly).
+        Requires ``fp8=True``. Default False keeps the bf16 FSDP path.
+    moe_router_force_load_balancing : bool, keyword-only, default False
+        Sets ``model.config.moe_router_force_load_balancing``. When True,
+        TopKRouter picks random unique top-k indices for MoE load-balanced
+        benchmarks. Mutually exclusive with router replay.
 
     Returns
     -------
@@ -191,14 +240,36 @@ def apply_hp(
     file in Phase 2; rank 0 globally renames and writes index + config +
     tokenizer in Phase 3. See :func:`_save_checkpoint_hp`.
     """
+    from gpatch_v4.training_backend.light.distributed.parallelizer.fsdp_patch import (
+        apply_fsdp2_post_forward_patch,
+    )
+
+    apply_fsdp2_post_forward_patch()
+
+    if fsdp_fp8_gather and not fp8:
+        raise ValueError("fsdp_fp8_gather requires fp8=True")
+    if fp8 and (fp8_qat or fp4_qat):
+        raise ValueError("fp8 is incompatible with fp8_qat and fp4_qat")
+    if fp8 and MyTeGroupedLinearFp8 is None:
+        raise RuntimeError("fp8 requires Transformer Engine")
+
+    if ep_backend not in ("eager", "deepep"):
+        raise ValueError(f"unknown ep_backend: {ep_backend}")
+    if ep_backend == "deepep":
+        from .deepep_a2a import set_deepep_num_sms
+        set_deepep_num_sms(deepep_num_sms)
+
     model.config.attn_backend = attn_backend
-    # Sync attn_backend to every DeepseekV4Attention (including MTP blocks),
-    # because MTP blocks are constructed before apply_hp runs, and their
-    # self.self_attn.config is a deepcopy that may not have attn_backend.
-    for layer in _get_layers(model):
-        if isinstance(layer, DeepseekV4MTPBlock):
-            layer.config.attn_backend = attn_backend
-            assert layer.self_attn.config.attn_backend == attn_backend
+    model.config.indexer_backend = indexer_backend
+    model.config.ep_backend = ep_backend
+    model.config.deepep_num_sms = deepep_num_sms
+    model.config.amp_fp32 = amp_fp32
+    model.config.fp8_qat = fp8_qat
+    model.config.fp4_qat = fp4_qat
+    model.config.fp4_qat_indexer = fp4_qat_indexer
+    model.config.fp8 = fp8
+    model.config.fsdp_fp8_gather = fsdp_fp8_gather
+    model.config.moe_router_force_load_balancing = moe_router_force_load_balancing
 
     if mp_policy is None:
         mp_policy = MixedPrecisionPolicy(
@@ -224,6 +295,32 @@ def apply_hp(
     with torch.no_grad():
         for layer in layers:
             _shard_experts_dtensor(layer.mlp.experts, ep_2d_mesh)
+
+    if fsdp_fp8_gather:
+        for layer in layers:
+            experts = layer.mlp.experts
+            for name in ("gate_up_proj", "down_proj"):
+                param = getattr(experts, name)
+                if (
+                    param.shape[-2] % _FP8_BLOCK_SIZE[0] != 0 or
+                    param.shape[-1] % _FP8_BLOCK_SIZE[1] != 0
+                ):
+                    raise ValueError(
+                        f"FP8 all-gather requires {name} shape {tuple(param.shape)} "
+                        f"divisible by {_FP8_BLOCK_SIZE} in its last two dimensions"
+                    )
+                wrapped = Fp8TensorAg(param.detach())
+                setattr(
+                    experts,
+                    name,
+                    nn.Parameter(wrapped, requires_grad=param.requires_grad),
+                )
+            experts._fp8_all_gather_stats = _new_hook_stats()
+
+    if fp8:
+        for layer in layers:
+            experts = layer.mlp.experts
+            experts.fp8_grouped_linear = MyTeGroupedLinearFp8(num_gemms=experts.num_local_experts, )
 
     # Effective number of independent samples = world_size / cp_size.
     # Inside a cp-pair, all ranks see the same input (sequence partitioned
@@ -262,6 +359,7 @@ def apply_hp(
         # (cp_full_mesh, size=world_size). Override its divide factor to
         # match the independent-sample count.
         layer.set_gradient_divide_factor(grad_divide_factor)
+        layer.set_modules_to_forward_prefetch([layer.mlp.experts])
 
     if amp_fp32:
         for path in _FP32_KEEP_ROOT_PATHS:
@@ -271,6 +369,10 @@ def apply_hp(
             fully_shard(sub, mp_policy=fp32_keep_mp_policy)
             sub.set_gradient_divide_factor(grad_divide_factor)
 
+    fully_shard(model.model.embed_tokens, mp_policy=mp_policy)
+    model.model.embed_tokens.set_gradient_divide_factor(grad_divide_factor)
+    fully_shard(model.lm_head, mp_policy=mp_policy)
+    model.lm_head.set_gradient_divide_factor(grad_divide_factor)
     fully_shard(model, mp_policy=mp_policy)
     model.set_gradient_divide_factor(grad_divide_factor)
 
@@ -318,25 +420,53 @@ def _bind_cp(
     cp_size = cp_mesh.size()
     cp_rank = cp_mesh.get_local_rank()
 
-    # Outer wrapper attrs (for the test code & general introspection).
+    _set_cp_group(model, cp_group, cp_size, cp_rank)
+    model._cp_mesh = cp_mesh
+
+
+def _set_cp_group(
+    model: nn.Module,
+    cp_group: Optional[dist.ProcessGroup],
+    cp_size: int,
+    cp_rank: int,
+) -> None:
     model._cp_group = cp_group
     model._cp_size = cp_size
     model._cp_rank = cp_rank
-    model._cp_mesh = cp_mesh
-
-    # Inner DeepseekV4Model needs these for ``forward`` to know to slice
-    # input_ids / position_ids and pass causal_mask=None down to attention.
     inner = model.model
     inner.cp_group = cp_group
     inner.cp_size = cp_size
     inner.cp_rank = cp_rank
 
-    # Every attention block: CP comm primitives read these.
     layers = _get_layers(model)
     for layer in layers:
         layer.self_attn.cp_group = cp_group
         layer.self_attn.cp_size = cp_size
         layer.self_attn.cp_rank = cp_rank
+
+
+def bind_dynamic_cp(
+    model: nn.Module,
+    cp_group: dist.ProcessGroup,
+):
+    return bind_dynamic_cp_model(
+        model,
+        cp_group,
+        _get_dynamic_cp_state,
+        _set_dynamic_cp_state,
+    )
+
+
+def _get_dynamic_cp_state(model: nn.Module) -> DynamicCPState:
+    return DynamicCPState(
+        getattr(model, "_cp_group", None),
+        getattr(model, "_cp_size", 1),
+        getattr(model, "_cp_rank", 0),
+    )
+
+
+def _set_dynamic_cp_state(model: nn.Module, state: DynamicCPState) -> None:
+    _set_cp_group(model, state.group, state.size, state.rank)
 
 
 # ---------------------------------------------------------------------------

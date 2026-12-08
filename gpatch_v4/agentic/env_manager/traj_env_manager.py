@@ -14,6 +14,7 @@ import torch
 from transformers import PreTrainedTokenizer
 
 from gpatch_v4.agentic.env.tool_reason_env_wrapper import ToolReasonEnvWrapper
+from gpatch_v4.agentic.env_manager.position_utils import agentic_mrope_placeholders
 from gpatch_v4.agentic.env_manager.token_mask_utils import (
     compute_conversation_end_token_id,
     custom_apply_chat_template,
@@ -22,9 +23,62 @@ from gpatch_v4.agentic.env_manager.utils import EnvManagerStrMixin, RolloutCache
 from gpatch_v4.agentic.llm_proxy import create_llm_proxy
 from gpatch_v4.client import SamplerClient
 from gpatch_v4.configs.config import AgenticRlConfig
-from gpatch_v4.utils import log
+from gpatch_v4.utils import log, log_debug
 from gpatch_v4.utils.constants import GenerateStopReason
+from gpatch_v4.utils.data_manipulate_utils import aggregate_metrics
 from gpatch_v4.utils.str_utils import contains_renderable_field
+
+
+def make_invalid_traj_dummy_batch(
+    metric_schema=(),
+    pad_token_id=None,
+    routed_experts_shape=None,
+    model_arch=None,
+    seq_length=None,
+    pad_to_mulitiple_of=None,
+):
+    """Build a THD/BSHD-safe placeholder for empty or failed trajectories.
+
+    GRPO THD packing requires ``sequence_lengths == tokens.numel() >= 2``.
+    The response mask is all-False so the sample contributes no PPO loss.
+    A length-2 placeholder also gets a non-zero padded budget in
+    ``convert_mbs_for_pack_seq`` (unlike the old ``sequence_lengths=0`` dummy).
+
+    For mRoPE arches (qwen3.5 / qwen3_vl / omni / wemm), ``position_ids``
+    and ``image_input_mask`` are padded to
+    ``max(seq_length, ceil(2 / pad_multi) * pad_multi)`` so
+    ``Qwen3VLPrepareDataForward`` will not 0-pad mRoPE ids.
+    """
+    pad_id = 0 if pad_token_id is None else int(pad_token_id)
+    # 2 tokens → shifted axis length 1 for mask / rollout_log_probs.
+    tokens = torch.tensor([pad_id, pad_id], dtype=torch.long)
+    position_ids, image_input_mask = agentic_mrope_placeholders(
+        tokens.numel(),
+        model_arch,
+        seq_length,
+        pad_to_mulitiple_of,
+    )
+    result = {
+        "tokens": [tokens],
+        "prompt_lengths": [torch.tensor(1, dtype=torch.long)],
+        "sequence_lengths": [torch.tensor(2, dtype=torch.long)],
+        "rewards": [torch.tensor(0.0, dtype=torch.float)],
+        "mask": [torch.tensor([False], dtype=torch.bool)],
+        "position_ids": [position_ids],
+        "image_input_mask": [image_input_mask],
+        "rollout_log_probs": [torch.tensor([0.0], dtype=torch.float)],
+    }
+    if routed_experts_shape is not None:
+        num_layers, moe_router_topk = routed_experts_shape
+        assert num_layers > 0 and moe_router_topk > 0, routed_experts_shape
+        dummy_experts = torch.arange(moe_router_topk, dtype=torch.int32)
+        result["routed_experts"] = [
+            dummy_experts.view(1, 1, moe_router_topk).expand(2, num_layers,
+                                                             moe_router_topk).contiguous()
+        ]
+    for name in metric_schema or ():
+        result[name] = [torch.tensor(0.0, dtype=torch.float)]
+    return result
 
 
 class TrajEnvManager(EnvManagerStrMixin):
@@ -70,17 +124,48 @@ class TrajEnvManager(EnvManagerStrMixin):
     #  Public API
     # ------------------------------------------------------------------ #
 
-    def run(self, seed: int, ppo_step: int, data: Dict[str, Any]) -> Dict[str, List[Any]]:
+    def _router_replay_shape(self) -> Optional[tuple[int, int]]:
+        """Return sampler routing ``(num_layers, topk)`` when replay is enabled."""
+        if not self.rl_config.training.moe_router_replay:
+            return None
+
+        num_layers = self.rl_config.training.moe_router_replay_num_layers
+        moe_router_topk = self.rl_config.training.moe_router_replay_topk
+        if num_layers is None or moe_router_topk is None:
+            raise ValueError(
+                "MoE router replay layout was not resolved before agentic rollout; "
+                "RolloutController.setup must populate "
+                "training.moe_router_replay_num_layers/topk"
+            )
+        return int(num_layers), int(moe_router_topk)
+
+    def run(
+        self,
+        seed: int,
+        ppo_step: int,
+        data: Dict[str, Any],
+        is_eval: bool = False,
+    ) -> Dict[str, List[Any]]:
         """Run a single trajectory and return a rollout_batch dict."""
+        self.is_eval = is_eval
+        self.sampling_seed_offset = seed * 10 + self.env_config["env_id"]
         rollout_cache = self._reset(seed, ppo_step, data)
         assert rollout_cache is not None
 
         while not rollout_cache.terminated:
             lm_output = self._make_decision(rollout_cache)
             stop_reason = lm_output.get("stop_reason")
-            if stop_reason == GenerateStopReason.FINISH:
+            if stop_reason in (
+                GenerateStopReason.FINISH,
+                GenerateStopReason.MAX_GEN_LENGTH,
+            ):
+                # Both reasons contain a sampled response. Let env.step decide
+                # whether consuming that response terminates the trajectory.
                 rollout_cache = self._step(lm_output)
-            if stop_reason == GenerateStopReason.MAX_LENGTH or stop_reason == GenerateStopReason.ABORT:
+            elif stop_reason in (
+                GenerateStopReason.MAX_LENGTH,
+                GenerateStopReason.ABORT,
+            ):
                 break
 
         return self._formulate_rollout_batch(rollout_cache)
@@ -153,10 +238,28 @@ class TrajEnvManager(EnvManagerStrMixin):
         input_ids = self._format_messages(rollout_cache)
         seq_length = self.rl_config.training.seq_length
 
-        if input_ids.shape[1] >= seq_length:
+        # Some long-horizon agents can compact their conversation after the
+        # model endpoint reports a context overflow.  Reserve enough room for
+        # one full generation so a context-limited request is reported as
+        # MAX_LENGTH *before* sampling, instead of being misreported as a
+        # normal finish_reason=length response after consuming the remaining
+        # context.  The default is zero to preserve existing env behaviour.
+        context_compaction_reserve_tokens = int(
+            self.env_config.get("context_compaction_reserve_tokens", 0) or 0
+        )
+        context_remaining_tokens = seq_length - input_ids.shape[1]
+
+        if (
+            input_ids.shape[1] >= seq_length or (
+                context_compaction_reserve_tokens > 0 and
+                context_remaining_tokens < context_compaction_reserve_tokens
+            )
+        ):
             log(
                 f"sequence_length = {seq_length} input_ids length = {input_ids.shape[1]}, "
-                "maybe you should increase the response_length"
+                f"context_remaining_tokens = {context_remaining_tokens}, "
+                f"context_compaction_reserve_tokens = {context_compaction_reserve_tokens}; "
+                "requesting context compaction"
             )
             rollout_cache.terminated = True
             rollout_cache.terminated_reason = "EXCEED_MAX_LENGTH"
@@ -166,11 +269,17 @@ class TrajEnvManager(EnvManagerStrMixin):
         # 注意：sampler 端的 generate_func 必须读这个 key 并用它去 override 引擎默认
         # 的 max_new_tokens。若 generate_func 未实现该逻辑，此处只是冗余信息，无害。
         prompt_token_ids = input_ids[0]
+        max_tokens_per_step = self.env_config["max_tokens_per_step"]
         max_new_tokens_cap = seq_length - input_ids.shape[1]
+        if max_tokens_per_step is not None and max_tokens_per_step > 0:
+            max_new_tokens_cap = min(max_new_tokens_cap, max_tokens_per_step)
+        # seed_offset 用 env id 来标志，让一个轨迹一个seed，不管多少轮，不同轨迹不同 seed
         lm_output = self.llm_proxy.generate(
             {
                 "prompt_token_ids": prompt_token_ids,
                 "max_new_tokens": max_new_tokens_cap,
+                "seed_offset": self.sampling_seed_offset,
+                "is_eval": self.is_eval,
             },
             engine_index=self.env_config["engine_index"],
         )
@@ -192,6 +301,39 @@ class TrajEnvManager(EnvManagerStrMixin):
 
         content = rollout_cache.history[-1]
 
+        if self.rl_config.training.moe_router_replay:
+            routed_experts = lm_output.pop("routed_experts", None)
+            assert routed_experts is not None, (
+                "moe_router_replay is enabled, but the agentic sampler response "
+                "does not contain routed_experts"
+            )
+            assert torch.is_tensor(routed_experts) and routed_experts.ndim == 3, (
+                "routed_experts must be a [seq, layer, topk] tensor, got "
+                f"{type(routed_experts)=}, "
+                f"shape={getattr(routed_experts, 'shape', None)}"
+            )
+            expected_seq_len = input_ids.shape[1] + len(response_ids)
+            assert routed_experts.shape[0] == expected_seq_len, (
+                "agentic routing must cover the complete sampler request: "
+                f"{routed_experts.shape[0]=} != {expected_seq_len=}"
+            )
+            expected_shape = self._router_replay_shape()
+            assert expected_shape is not None
+            assert tuple(routed_experts.shape[1:]) == expected_shape, (
+                "agentic routing layer/topk shape mismatch: "
+                f"{tuple(routed_experts.shape[1:])=} != {expected_shape=}"
+            )
+
+            # The sampler returns routing for the complete request prefix plus
+            # this turn's response. Keep only the current turn's suffix here so
+            # every history item remains self-contained when a trajectory is
+            # truncated or branched. clone() avoids retaining the full tensor's
+            # backing storage through a view.
+            current_turn_seq_len = len(content["prompt_ids"]) + len(response_ids)
+            current_turn_start = expected_seq_len - current_turn_seq_len
+            assert current_turn_start >= 0
+            content["routed_experts"] = routed_experts[current_turn_start:].clone()
+
         output_logprobs = lm_output.get("output_logprobs")
         if output_logprobs is not None:
             content["rollout_log_probs"] = (
@@ -206,16 +348,37 @@ class TrajEnvManager(EnvManagerStrMixin):
                 "content": self.tokenizer.decode(response_ids, skip_special_tokens=True),
             }
         )
-
-        lm_output["stop_reason"] = GenerateStopReason.FINISH
+        log_debug(
+            f"make decision input content: {self.tokenizer.decode(input_ids[0], skip_special_tokens=False)}"
+        )
+        log_debug(
+            f"make decision output content: {self.tokenizer.decode(response_ids, skip_special_tokens=False)}"
+        )
+        engine_finish_reason = lm_output.get("engine_finish_reason")
+        if engine_finish_reason == "length":
+            lm_output["stop_reason"] = GenerateStopReason.MAX_GEN_LENGTH
+        elif engine_finish_reason == "abort":
+            lm_output["stop_reason"] = GenerateStopReason.ABORT
+        else:
+            # SGLang uses "stop" for EOS / a configured stop token. Keep the
+            # historical fallback for backends that do not expose a reason.
+            lm_output["stop_reason"] = GenerateStopReason.FINISH
         return lm_output
 
     def _step(self, lm_output: Dict) -> RolloutCache:
         response_ids = lm_output.get("response_ids")
         if hasattr(response_ids, "tolist"):
             response_ids = response_ids.tolist()
+        # Trailing EOS stays in the stored response_ids used for training.
+        # Strip it only from the text handed to env.step.
+        decode_ids = response_ids
+        if (
+            isinstance(decode_ids, list) and decode_ids and
+            decode_ids[-1] == self.tokenizer.eos_token_id
+        ):
+            decode_ids = decode_ids[:-1]
         responses = self.tokenizer.decode(
-            response_ids if isinstance(response_ids, list) else response_ids,
+            decode_ids,
             skip_special_tokens=False,
         )
         if not isinstance(responses, str):
@@ -282,7 +445,7 @@ class TrajEnvManager(EnvManagerStrMixin):
             if contains_renderable_field(self.agent_template, "actions_left"):
                 render_dict["actions_left"] = content["actions_left"]
             if contains_renderable_field(self.agent_template, "max_response_length"):
-                render_dict["max_response_length"] = self.env_config.get("max_tokens_per_step", 512)
+                render_dict["max_response_length"] = self.env_config["max_tokens_per_step"]
             user_content += self.agent_template.format(**render_dict)
             messages.append({"role": "user", "content": user_content})
 
@@ -323,15 +486,18 @@ class TrajEnvManager(EnvManagerStrMixin):
             rollout_cache.history.pop(-1)
 
         if len(rollout_cache.history) == 0:
-            dummy_result = {
-                "tokens": [torch.tensor([0], dtype=torch.long)],
-                "prompt_lengths": [torch.tensor(0, dtype=torch.long)],
-                "sequence_lengths": [torch.tensor(0, dtype=torch.long)],
-                "rewards": [torch.tensor([0], dtype=torch.float)],
-                "mask": [torch.tensor([0], dtype=torch.bool)],
-                "rollout_log_probs": [torch.tensor([0.0], dtype=torch.float)],
-            }
-            return dummy_result
+            assert self.tokenizer is not None
+            tokenizer = self.tokenizer
+            pad_token_id = getattr(tokenizer, "pad_token_id", 0)
+            metric_schema = getattr(self, "metric_schema", ())
+            return make_invalid_traj_dummy_batch(
+                metric_schema,
+                pad_token_id,
+                routed_experts_shape=self._router_replay_shape(),
+                model_arch=self.rl_config.policy.model_arch,
+                seq_length=self.rl_config.training.seq_length,
+                pad_to_mulitiple_of=self.rl_config.training.pad_to_mulitiple_of,
+            )
 
         scores = [item["reward"] for item in rollout_cache.history]
 
@@ -359,16 +525,76 @@ class TrajEnvManager(EnvManagerStrMixin):
         resp_mask = torch.tensor(response_masks, dtype=torch.bool)
         mask = resp_mask[1:]  # shifted by 1 to align with logprobs (L-1)
 
+        L = tokens.shape[-1]
+        position_ids, image_input_mask = agentic_mrope_placeholders(
+            L,
+            self.rl_config.policy.model_arch,
+            self.rl_config.training.seq_length,
+            self.rl_config.training.pad_to_mulitiple_of,
+        )
+
         result = {
             "tokens": [tokens],
             "prompt_lengths": [prompt_lengths],
             "sequence_lengths": [sequence_lengths],
             "rewards": [rewards],
             "mask": [mask],
+            "position_ids": [position_ids],
+            "image_input_mask": [image_input_mask],
         }
+
+        if self.rl_config.training.moe_router_replay:
+            expected_shape = self._router_replay_shape()
+            assert expected_shape is not None
+            routed_experts_by_turn = []
+            for turn_idx, item in enumerate(rollout_cache.history):
+                turn_routed_experts = item.get("routed_experts")
+                assert turn_routed_experts is not None, (
+                    "moe_router_replay is enabled, but trajectory turn "
+                    f"{turn_idx} has no routed_experts"
+                )
+                assert torch.is_tensor(turn_routed_experts) and turn_routed_experts.ndim == 3
+                turn_seq_len = len(item["prompt_ids"]) + len(item["response_ids"])
+                assert turn_routed_experts.shape[0] == turn_seq_len, (
+                    "agentic routing is not token-aligned for trajectory turn "
+                    f"{turn_idx}: {turn_routed_experts.shape[0]=} != {turn_seq_len=}"
+                )
+                assert tuple(turn_routed_experts.shape[1:]) == expected_shape, (
+                    "agentic routing layer/topk shape mismatch for trajectory turn "
+                    f"{turn_idx}: {tuple(turn_routed_experts.shape[1:])=} != "
+                    f"{expected_shape=}"
+                )
+                routed_experts_by_turn.append(turn_routed_experts)
+
+            routed_experts = torch.cat(routed_experts_by_turn, dim=0)
+            assert routed_experts.shape[0] == seq_len, (
+                "final agentic routing is not token-aligned: "
+                f"{routed_experts.shape[0]=} != {seq_len=}"
+            )
+            result["routed_experts"] = [routed_experts]
 
         if rollout_log_probs:
             rlp = torch.tensor(rollout_log_probs, dtype=torch.float)
             result["rollout_log_probs"] = [rlp[1:]]  # shift by 1 to align with logprobs
+
+        # Aggregate per-step env metrics (e.g. success/action_is_valid/format_penalty)
+        # into trajectory-level scalars and surface them on the rollout_batch so
+        # that ``compute_rollout_metrics`` (which scans for keys listed in
+        # ``training.metrics_report``) can all-reduce and report them.
+        history_metrics: List[Dict[str, Any]] = []
+        agg_mode: Dict[str, str] = {}
+        for item in rollout_cache.history:
+            m = item.get("metrics")
+            if isinstance(m, dict) and m:
+                history_metrics.append(m)
+                item_mode = item.get("metrics_agg_mode")
+                if isinstance(item_mode, dict):
+                    agg_mode.update(item_mode)
+        if history_metrics:
+            traj_metrics = aggregate_metrics(history_metrics, agg_mode)
+            for name, val in traj_metrics.items():
+                result[name] = [torch.tensor(float(val), dtype=torch.float)]
+
+        result["num_actions"] = [torch.tensor(float(rollout_cache.step), dtype=torch.float)]
 
         return result

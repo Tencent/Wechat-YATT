@@ -31,6 +31,7 @@ import torch
 from torch import distributed as dist
 from torch.autograd import Function
 
+from .a2a import all_to_all_uneven
 from .thd import PackedSeqParams, cp_slice_layout
 
 __all__ = [
@@ -38,12 +39,39 @@ __all__ = [
     "swa_ring_kv",
     "compressor_cp_ring",
     "compressor_cp_ag",
+    "indexer_zigzag_all_to_all",
     "build_cp_causal_mask",
 ]
 
 # ---------------------------------------------------------------------------
 # Autograd Functions
 # ---------------------------------------------------------------------------
+
+
+def _ring_all_to_all(
+    *,
+    send_tensor: torch.Tensor,
+    send_peer: int,
+    recv_peer: int,
+    group,
+    seq_dim: int,
+) -> torch.Tensor:
+    group_size = dist.get_world_size(group)
+    send_flat = send_tensor.movedim(seq_dim, 0).contiguous()
+    num_tokens = send_flat.shape[0]
+    input_split_sizes = [0] * group_size
+    output_split_sizes = [0] * group_size
+    input_split_sizes[send_peer] = num_tokens
+    output_split_sizes[recv_peer] = num_tokens
+    recv_flat = torch.empty_like(send_flat)
+    dist.all_to_all_single(
+        recv_flat,
+        send_flat,
+        output_split_sizes=output_split_sizes,
+        input_split_sizes=input_split_sizes,
+        group=group,
+    )
+    return recv_flat.movedim(0, seq_dim).contiguous()
 
 
 class _SendLastAndPrepend(Function):
@@ -65,10 +93,11 @@ class _SendLastAndPrepend(Function):
     -------
     * Input: ``x`` shape ``[..., S, ...]`` along ``seq_dim``.
     * Side effects:
-      - ``isend(x[..., -k:, ...])`` to ``cp_rank + 1`` if ``cp_rank < cp_size - 1``.
-      - ``irecv prefix`` from ``cp_rank - 1`` if ``cp_rank > 0``.
+      - every rank sends its last ``k`` tokens to ``(cp_rank + 1) % cp_size``
+        through an all-to-all permutation.
+      - every rank receives a prefix from ``(cp_rank - 1) % cp_size``.
     * Output:
-      - rank 0: ``x``.
+      - rank 0: ``x`` (the received last-rank prefix is intentionally dropped).
       - rank > 0: ``cat([prefix, x], dim=seq_dim)`` shape ``[..., k+S, ...]``.
 
     Backward
@@ -85,6 +114,9 @@ class _SendLastAndPrepend(Function):
     * rank < cp_size-1: ``irecv`` the gradient from rank ``r+1`` (it computed
       the gradient on the slice we sent forward) and add it to the last-k
       slice of ``grad_local``.
+    * rank 0 sends a dummy zero prefix-gradient to the last rank, which drops
+      it; this keeps the ring communication topology symmetric without changing
+      the math.
 
     The result is ``grad_x = grad_local`` with the cross-rank contribution
     folded into the last-k slice.
@@ -96,27 +128,16 @@ class _SendLastAndPrepend(Function):
         ctx.cp_rank, ctx.cp_size, ctx.cp_group = cp_rank, cp_size, cp_group
         ctx.k, ctx.seq_dim = k, seq_dim
 
-        prefix: torch.Tensor | None = None
-        if cp_rank > 0:
-            prefix_shape = list(x.shape)
-            prefix_shape[seq_dim] = k
-            prefix = x.new_zeros(prefix_shape)
+        send_buf = x.narrow(seq_dim, x.shape[seq_dim] - k, k).contiguous()
+        prefix = _ring_all_to_all(
+            send_tensor=send_buf,
+            send_peer=(cp_rank + 1) % cp_size,
+            recv_peer=(cp_rank - 1) % cp_size,
+            group=cp_group,
+            seq_dim=seq_dim,
+        )
 
-        # NOTE: ``dist.P2POp(peer=...)`` expects the *global* rank; we have
-        # only group-local cp_rank±1 (and the model code never even sees the
-        # global rank → group-local mapping). Use ``group_peer=`` instead,
-        # which is interpreted relative to ``group``.
-        ops: list[dist.P2POp] = []
-        if cp_rank > 0:
-            ops.append(dist.P2POp(dist.irecv, prefix, group_peer=cp_rank - 1, group=cp_group))
-        if cp_rank < cp_size - 1:
-            send_buf = x.narrow(seq_dim, x.shape[seq_dim] - k, k).contiguous()
-            ops.append(dist.P2POp(dist.isend, send_buf, group_peer=cp_rank + 1, group=cp_group))
-        if ops:
-            for req in dist.batch_isend_irecv(ops):
-                req.wait()
-
-        if prefix is None:
+        if cp_rank == 0:
             # rank 0: no prefix → output is ``x`` itself. Returning ``x``
             # directly (rather than a clone) is fine: backward only uses
             # ``ctx.cp_rank`` etc.; no save_for_backward is needed.
@@ -128,36 +149,29 @@ class _SendLastAndPrepend(Function):
         cp_rank, cp_size, cp_group = ctx.cp_rank, ctx.cp_size, ctx.cp_group
         k, seq_dim = ctx.k, ctx.seq_dim
 
-        # Split grad_out into prefix-grad (rank > 0) and local-grad.
+        prefix_shape = list(grad_out.shape)
+        prefix_shape[seq_dim] = k
+
         if cp_rank > 0:
             grad_prefix = grad_out.narrow(seq_dim, 0, k).contiguous()
             grad_local = grad_out.narrow(seq_dim, k, grad_out.shape[seq_dim] - k).contiguous()
         else:
-            grad_prefix = None
+            grad_prefix = grad_out.new_zeros(prefix_shape)
             grad_local = grad_out.contiguous()
 
-        # Allocate recv buffer (sized off grad_local so dtype/shape match
-        # the original input).
-        recv_grad: torch.Tensor | None = None
-        if cp_rank < cp_size - 1:
-            recv_shape = list(grad_local.shape)
-            recv_shape[seq_dim] = k
-            recv_grad = grad_local.new_zeros(recv_shape)
-
-        ops: list[dist.P2POp] = []
-        if cp_rank > 0:
-            ops.append(dist.P2POp(dist.isend, grad_prefix, group_peer=cp_rank - 1, group=cp_group))
-        if cp_rank < cp_size - 1:
-            ops.append(dist.P2POp(dist.irecv, recv_grad, group_peer=cp_rank + 1, group=cp_group))
-        if ops:
-            for req in dist.batch_isend_irecv(ops):
-                req.wait()
+        recv_grad = _ring_all_to_all(
+            send_tensor=grad_prefix,
+            send_peer=(cp_rank - 1) % cp_size,
+            recv_peer=(cp_rank + 1) % cp_size,
+            group=cp_group,
+            seq_dim=seq_dim,
+        )
 
         # local-path grad + cross-rank grad on the sent slice.
         # ``grad_local`` may be a narrowed view of ``grad_out``; clone so
         # the in-place add doesn't surprise upstream.
         grad_x = grad_local.clone()
-        if recv_grad is not None:
+        if cp_rank < cp_size - 1:
             grad_x.narrow(seq_dim, grad_x.shape[seq_dim] - k, k).add_(recv_grad)
         return grad_x, None, None, None
 
@@ -205,6 +219,171 @@ class _AllGatherSeq(Function):
 # ---------------------------------------------------------------------------
 
 
+def _indexer_zigzag_cp_rank_ids(
+    packed_seq_params: PackedSeqParams,
+    cp_size: int,
+) -> torch.Tensor:
+    assert packed_seq_params.layout is not None
+    total_seqlen = packed_seq_params.total_seqlen
+    assert total_seqlen % cp_size == 0
+
+    cu_padded = packed_seq_params.cu_seqlens_q_padded
+    seg_lengths = cu_padded[1:] - cu_padded[:-1]
+    assert torch.all(
+        seg_lengths % (2 * cp_size) == 0
+    ).item(), ("each packed segment length must be divisible by 2 * cp_size "
+               f"({2 * cp_size})")
+
+    positions = torch.arange(total_seqlen, device=cu_padded.device, dtype=torch.int32)
+    seg_ids = packed_seq_params.layout.seg_id_per_token_full
+    assert seg_ids.shape == (total_seqlen, )
+    seg_starts = cu_padded[:-1][seg_ids]
+    chunk_lengths = (seg_lengths // (2 * cp_size))[seg_ids]  # seq -> seg -> 2xCP chunks
+    chunk_ids = (positions - seg_starts) // chunk_lengths
+    return torch.minimum(chunk_ids, 2 * cp_size - 1 - chunk_ids)
+
+
+def _indexer_zigzag_split_sizes(
+    packed_seq_params: PackedSeqParams,
+    cp_rank: int,
+    cp_size: int,
+    sliced_layout,
+):
+    """Build zigzag a2a split sizes and attach rank-local ``*_zz`` layout fields.
+
+    Each padded segment is split into ``2 * cp_size`` equal chunks and assigned
+    to ranks in ``[0, ..., P-1, P-1, ..., 0]`` order.
+
+    Parameters
+    ----------
+    packed_seq_params : PackedSeqParams
+        Global, unsliced THD metadata (``layout`` MUST be the global layout).
+    cp_rank : int
+    cp_size : int
+    sliced_layout : _PackedSeqLayout
+        Contiguous per-rank layout from :func:`cp_slice_layout`.
+
+    Returns
+    -------
+    split_sizes_cont_to_zz : list of int
+        Tokens sent from this contiguous partition to each zigzag rank.
+    split_sizes_zz_to_cont : list of int
+        Tokens received by this zigzag rank from each contiguous partition.
+    order_cont_to_zz : Tensor
+        Rank-local stable permutation grouped by zigzag destination rank.
+    sliced_layout : _PackedSeqLayout
+        ``sliced_layout`` with ``seg_id_per_token_zz`` and per-``m``
+        ``causal_threshold_per_token_zz`` filled in zigzag receive order.
+    """
+    assert packed_seq_params.layout is not None
+    global_layout = packed_seq_params.layout
+    cp_rank_id_per_token = _indexer_zigzag_cp_rank_ids(packed_seq_params, cp_size)
+
+    s_local = packed_seq_params.total_seqlen // cp_size
+    device = cp_rank_id_per_token.device
+    cp_rank_id_per_chunk = cp_rank_id_per_token.view(cp_size, s_local)
+    local_cp_rank_ids = cp_rank_id_per_chunk[cp_rank]
+    split_sizes_cont_to_zz_tensor = torch.bincount(local_cp_rank_ids, minlength=cp_size)
+    split_sizes_zz_to_cont_tensor = (cp_rank_id_per_chunk == cp_rank).sum(dim=1)
+
+    split_sizes_cont_to_zz = split_sizes_cont_to_zz_tensor.tolist()
+    split_sizes_zz_to_cont = split_sizes_zz_to_cont_tensor.tolist()
+    order_cont_to_zz = torch.argsort(local_cp_rank_ids, stable=True)
+
+    local_arange = torch.arange(s_local, device=device, dtype=torch.long)
+    zz_token_indices = torch.cat(
+        [i * s_local + local_arange[cp_rank_id_per_chunk[i] == cp_rank] for i in range(cp_size)]
+    )
+
+    assert sum(split_sizes_cont_to_zz) == s_local
+    assert sum(split_sizes_zz_to_cont) == s_local
+    assert zz_token_indices.shape == (s_local, )
+
+    sliced_layout = dataclasses.replace(
+        sliced_layout,
+        seg_id_per_token_zz=global_layout.seg_id_per_token_full[zz_token_indices],
+        per_m={
+            m:
+                dataclasses.replace(
+                    per_m,
+                    causal_threshold_per_token_zz=(
+                        global_layout.per_m[m].causal_threshold_per_token[zz_token_indices]
+                    ),
+                )
+            for m, per_m in sliced_layout.per_m.items()
+        },
+    )
+    return split_sizes_cont_to_zz, split_sizes_zz_to_cont, order_cont_to_zz, sliced_layout
+
+
+def indexer_zigzag_all_to_all(
+    tensors: tuple[torch.Tensor, ...],
+    packed_seq_params: PackedSeqParams,
+    cp_group,
+    *,
+    seq_dim: int,
+    cont_to_zz: bool,
+) -> tuple[torch.Tensor, ...]:
+    """Switch rank-local tensors between contiguous and zigzag token order.
+
+    Parameters
+    ----------
+    tensors : tuple of Tensor
+        Every tensor has the same rank-local token count on ``seq_dim``.
+    packed_seq_params : PackedSeqParams
+        Rank-local metadata returned by :func:`cp_chunk_data`.
+    cp_group : torch.distributed.ProcessGroup
+    seq_dim : int
+        Token axis shared by all input tensors.
+    cont_to_zz : bool
+        ``True`` dispatches contiguous tokens to per-segment zigzag ranks;
+        ``False`` returns computed rows to their contiguous owners.
+
+    Returns
+    -------
+    tuple of Tensor
+        Tensors in the requested ownership and token order.
+    """
+    cp_size = dist.get_world_size(cp_group)
+    if cp_size == 1:
+        return tensors
+
+    split_sizes_cont_to_zz = packed_seq_params.split_sizes_cont_to_zz
+    split_sizes_zz_to_cont = packed_seq_params.split_sizes_zz_to_cont
+    assert split_sizes_cont_to_zz is not None
+    assert split_sizes_zz_to_cont is not None
+    assert len(split_sizes_cont_to_zz) == cp_size
+    assert len(split_sizes_zz_to_cont) == cp_size
+
+    s_local = packed_seq_params.total_seqlen // cp_size
+    order_cont_to_zz = packed_seq_params.order_cont_to_zz
+    assert order_cont_to_zz is not None
+
+    outputs = []
+    for tensor in tensors:
+        seq_first = tensor.movedim(seq_dim, 0).contiguous()
+        assert seq_first.shape[0] == s_local
+        if cont_to_zz:
+            send = seq_first[order_cont_to_zz]
+            output = all_to_all_uneven(
+                send,
+                split_sizes_cont_to_zz,
+                split_sizes_zz_to_cont,
+                cp_group,
+            )
+        else:
+            output = all_to_all_uneven(
+                seq_first,
+                split_sizes_zz_to_cont,
+                split_sizes_cont_to_zz,
+                cp_group,
+            )
+            tmp = output.clone()
+            output[order_cont_to_zz] = tmp
+        outputs.append(output.movedim(0, seq_dim).contiguous())
+    return tuple(outputs)
+
+
 def cp_chunk_data(
     cp_rank: int,
     cp_size: int,
@@ -232,6 +411,8 @@ def cp_chunk_data(
     ``layout`` is sliced via :func:`gpatch_v4.models.deepseek_v4.thd.cp_slice_layout`
     so per-token / per-window positional fields carry the per-rank
     "with CP all2all prefix" view that downstream compressors consume.
+    The returned PSP also caches this rank's contiguous↔zigzag Indexer
+    all-to-all split sizes.
     Other PSP fields (cu_seqlens_q*, max_seqlen_q, total_seqlen) stay
     GLOBAL — attention's compressor stage-2 all-gathers back to the
     global window axis.
@@ -299,13 +480,31 @@ def cp_chunk_data(
             "packed_seq_params.layout is None; pack_sequences() should "
             "have populated it"
         )
+        global_layout = packed_seq_params.layout
         sliced_layout = cp_slice_layout(
-            packed_seq_params.layout,
+            global_layout,
             cp_rank,
             cp_size,
             packed_seq_params.total_seqlen,
         )
-        local_psp = dataclasses.replace(packed_seq_params, layout=sliced_layout)
+        (
+            split_sizes_cont_to_zz,
+            split_sizes_zz_to_cont,
+            order_cont_to_zz,
+            sliced_layout,
+        ) = _indexer_zigzag_split_sizes(
+            packed_seq_params,
+            cp_rank,
+            cp_size,
+            sliced_layout,
+        )
+        local_psp = dataclasses.replace(
+            packed_seq_params,
+            layout=sliced_layout,
+            split_sizes_cont_to_zz=split_sizes_cont_to_zz,
+            split_sizes_zz_to_cont=split_sizes_zz_to_cont,
+            order_cont_to_zz=order_cont_to_zz,
+        )
     else:
         local_psp = None
 

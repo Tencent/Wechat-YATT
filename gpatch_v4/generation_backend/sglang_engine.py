@@ -4,7 +4,6 @@
 import asyncio
 import copy
 import io
-import math
 import os
 
 import numpy as np
@@ -18,6 +17,7 @@ import types
 from typing import Dict, List, Optional
 
 import sglang as sgl
+from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH, GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.managers.io_struct import (
     DestroyWeightsUpdateGroupReqInput,
     InitWeightsUpdateGroupReqInput,
@@ -31,7 +31,72 @@ from typing_extensions import override
 
 from gpatch_v4.generation_backend.infer_engine import InferEngine
 from gpatch_v4.generation_backend.routed_experts_utils import extract_routed_experts
-from gpatch_v4.utils import log
+from gpatch_v4.utils import GenerationAborted, log
+
+
+def raise_if_aborted(meta_info: dict) -> None:
+    """Signal a cancelled request before its missing logprobs trip an assert."""
+    finish_reason = meta_info.get("finish_reason")
+    if isinstance(finish_reason, dict):
+        aborted = finish_reason.get("type") == "abort"
+    elif isinstance(finish_reason, str):
+        # Native generate uses ``{"type": "abort"}``; OpenAI-style / some
+        # sglang versions emit the bare string.
+        aborted = finish_reason == "abort"
+    else:
+        aborted = False
+    if aborted:
+        raise GenerationAborted(f"sglang aborted a generation request: {finish_reason}")
+
+
+def cuda_graph_max_bs_args(value):
+    """Return the right kwarg dict for ServerArgs across sglang versions.
+
+    Older sglang uses ``cuda_graph_max_bs``; newer versions (>=0.5.5) split it
+    into ``cuda_graph_max_bs_decode`` and ``cuda_graph_max_bs_prefill``.
+    """
+    import dataclasses
+    if dataclasses.is_dataclass(sgl.ServerArgs):
+        fields = {f.name for f in dataclasses.fields(sgl.ServerArgs)}
+    else:
+        fields = set(sgl.ServerArgs.__annotations__)
+    if "cuda_graph_max_bs_decode" in fields:
+        return {"cuda_graph_max_bs_decode": value, "cuda_graph_max_bs_prefill": value}
+    return {"cuda_graph_max_bs": value}
+
+
+def filter_server_args_kwargs(kwargs: Dict) -> Dict:
+    """Drop keys that the installed ``sgl.ServerArgs`` does not accept."""
+    import dataclasses
+    if dataclasses.is_dataclass(sgl.ServerArgs):
+        fields = {f.name for f in dataclasses.fields(sgl.ServerArgs)}
+    else:
+        fields = set(sgl.ServerArgs.__annotations__)
+    return {k: v for k, v in kwargs.items() if k in fields}
+
+
+def save_sharded_model_kwargs(path, pattern=None, max_size=None):
+    """Return kwargs for ``Engine.save_sharded_model`` across sglang versions.
+
+    - sglang (e.g. 0.5.14): RPC target takes ``path`` / ``pattern`` /
+      ``max_size`` directly, so pass them as top-level kwargs.
+    - sglang (e.g. 0.5.10 with ``SchedulerUpdateWeightsMixin``): target is
+      ``save_sharded_model(self, params)`` and expects a single ``params`` dict.
+    """
+    import inspect
+
+    save_args = {"path": path, "pattern": pattern, "max_size": max_size}
+    try:
+        from sglang.srt.managers.scheduler_update_weights_mixin import (
+            SchedulerUpdateWeightsMixin,
+        )
+        params = inspect.signature(SchedulerUpdateWeightsMixin.save_sharded_model).parameters
+        if "params" in params and "path" not in params:
+            return {"params": save_args}
+    except Exception:
+        pass
+    return save_args
+
 
 # sglang engine 这里有一些 TODO：
 # 1. 输入从 prompt_ids 换成 text
@@ -55,10 +120,23 @@ class SglangEngine(InferEngine):
 
     def __init__(self, infer_engine, model_path, infer_engine_role, placement_type):
         super().__init__(infer_engine, model_path, infer_engine_role, placement_type)
+        self.cuda_graph_offload_enabled = os.environ.get("SGLANG_MEMORY_SAVER_CUDA_GRAPH",
+                                                         "").lower() in ("1", "true")
+        if self.cuda_graph_offload_enabled:
+            self.wake_up_tag[GPU_MEMORY_TYPE_CUDA_GRAPH] = True
+            self.all_supported_tags.append(GPU_MEMORY_TYPE_CUDA_GRAPH)
         self.sglang_version = sgl.__version__
-        # tokenizer_manager.get_load() is not safe to call concurrently; all
+        # tokenizer_manager.get_loads() is not safe to call concurrently; all
         # callers must go through this lock.
         self.get_load_lock = asyncio.Lock()
+
+    def _with_cuda_graph(self, tags: List[str]) -> List[str]:
+        if (
+            self.cuda_graph_offload_enabled and GPU_MEMORY_TYPE_KV_CACHE in tags and
+            GPU_MEMORY_TYPE_CUDA_GRAPH not in tags
+        ):
+            return [*tags, GPU_MEMORY_TYPE_CUDA_GRAPH]
+        return tags
 
     @override
     def shutdown(self) -> None:
@@ -206,6 +284,7 @@ class SglangEngine(InferEngine):
                 rep_outs = []
                 for rep_out in async_out:
                     meta = rep_out['meta_info']
+                    raise_if_aborted(meta)
                     assert 'output_token_logprobs' in meta, \
                         f"Missing key: output_token_logprobs, meta_info keys = {meta.keys()}"
                     rep_outs.append(
@@ -220,6 +299,7 @@ class SglangEngine(InferEngine):
                     )
             else:
                 meta = async_out['meta_info']
+                raise_if_aborted(meta)
                 assert 'output_token_logprobs' in meta, \
                     f"Missing key: output_token_logprobs, meta_info keys = {meta.keys()}"
                 rep_outs = [
@@ -239,17 +319,37 @@ class SglangEngine(InferEngine):
     @override
     async def flush_cache(self):
         """Flush the KV cache of the sglang engine."""
+        # Sleeping KV cache is already cleared; flushing again would touch unmapped GPU memory.
+        if not self.wake_up_tag[GPU_MEMORY_TYPE_KV_CACHE]:
+            log("Skip flush_cache: KV cache was cleared before sleep", rank=0)
+            return
+
         await self.infer_engine.tokenizer_manager.flush_cache()
 
     @override
+    async def abort_all_requests(self):
+        """Abort every in-flight request on this sglang engine."""
+        log("[SglangEngine] abort_all_requests called", rank=0)
+        ret = self.infer_engine.tokenizer_manager.abort_request(abort_all=True)
+        if asyncio.iscoroutine(ret):
+            ret = await ret
+        return ret
+
+    @override
     async def get_load(self) -> Dict[str, int]:
+        tm = self.infer_engine.tokenizer_manager
+        # sglang 0.5.14 renamed TokenizerManager.get_load -> get_loads and
+        # switched the payload to LoadSnapshot (num_running/waiting/used_tokens).
         async with self.get_load_lock:
-            loads = await self.infer_engine.tokenizer_manager.get_load()
+            if hasattr(tm, "get_loads"):
+                loads = await tm.get_loads()
+            else:
+                loads = await tm.get_load()
         if not loads:
-            # sglang's IPC communicator can return None when the scheduler is
-            # saturated; treat as "busy" so the caller routes elsewhere.
+            # sglang's IPC communicator can return None / [] when the scheduler
+            # is saturated; treat as "busy" so the caller routes elsewhere.
             log(
-                "[WARN] tokenizer_manager.get_load() returned None, "
+                "[WARN] tokenizer_manager.get_loads() returned empty, "
                 "reporting max load so caller avoids this cluster"
             )
             return {
@@ -259,23 +359,29 @@ class SglangEngine(InferEngine):
                 "num_waiting_reqs": 999,
             }
         ld = loads[0]
+        if hasattr(ld, "num_running_reqs"):
+            num_running_reqs = ld.num_running_reqs
+            num_waiting_reqs = ld.num_waiting_reqs
+            num_reqs = num_running_reqs + num_waiting_reqs
+            num_tokens = ld.num_used_tokens
+        else:
+            # Pre-0.5.14 GetLoad schema.
+            num_reqs = ld.num_reqs
+            num_waiting_reqs = ld.num_waiting_reqs
+            num_running_reqs = num_reqs - num_waiting_reqs
+            num_tokens = ld.num_tokens
         return {
-            "num_reqs": ld.num_reqs,
-            # ``num_tokens`` (total tokens in flight) may not be present in
-            # all sglang versions.  Fall back to the same large sentinel used
-            # in the ``not loads`` branch above so callers see a consistently
-            # "busy" signal and avoid this cluster rather than making routing
-            # decisions based on a semantically wrong value.
-            "num_tokens": getattr(ld, "num_tokens", 999999),
-            "num_running_reqs": ld.num_reqs - ld.num_waiting_reqs,
-            "num_waiting_reqs": ld.num_waiting_reqs,
+            "num_reqs": num_reqs,
+            "num_tokens": num_tokens,
+            "num_running_reqs": num_running_reqs,
+            "num_waiting_reqs": num_waiting_reqs,
         }
 
     @override
     async def wake_up(self, *args, **kwargs):
         """Resume memory occupation for specified tag groups."""
         assert self.placement_type != "disaggregated"
-        want_to_wake_up_tags: List[str] = kwargs.get("tags", self.all_supported_tags)
+        want_to_wake_up_tags = self._with_cuda_graph(kwargs.get("tags", self.all_supported_tags))
 
         # check if the tags are already awake
         should_wake_up_tags: List[str] = [
@@ -301,23 +407,61 @@ class SglangEngine(InferEngine):
         else:
             await self.infer_engine.tokenizer_manager.resume_memory_occupation(obj, None)
 
+    async def _wait_for_idle(self, timeout_s: float = 30):
+        """Flush cache and wait for the scheduler to become idle.
+        """
+        await self.infer_engine.tokenizer_manager.flush_cache(timeout_s=timeout_s)
+
     @override
     async def sleep(self, *args, **kwargs):
         """Release memory occupation for specified tag groups."""
         assert self.placement_type != "disaggregated"
-        want_to_sleep_tags = kwargs.get("tags", self.all_supported_tags)
+        want_to_sleep_tags = self._with_cuda_graph(kwargs.get("tags", self.all_supported_tags))
 
         # check if the tags are already asleep
         should_sleep_tags: List[str] = [tag for tag in want_to_sleep_tags if self.wake_up_tag[tag]]
         if len(should_sleep_tags) == 0:
             return
 
+        log(
+            f"SglangEngine sleep tags={should_sleep_tags}, "
+            "SGLANG_MEMORY_SAVER_CUDA_GRAPH="
+            f"{os.environ.get('SGLANG_MEMORY_SAVER_CUDA_GRAPH')}",
+            rank=0,
+        )
         kwargs["tags"] = should_sleep_tags
+        # The release RPC checks idleness; flushing an offloaded KV pool can access unmapped memory.
+        if self.wake_up_tag[GPU_MEMORY_TYPE_KV_CACHE]:
+            await self._wait_for_idle()
+        obj = ReleaseMemoryOccupationReqInput(*args, **kwargs)
+        await self.infer_engine.tokenizer_manager.release_memory_occupation(obj, None)
         for tag in should_sleep_tags:
             self.wake_up_tag[tag] = False
 
-        obj = ReleaseMemoryOccupationReqInput(*args, **kwargs)
+    async def release_kv_cache_for_weight_update(self):
+        """Release KV cache only before distributed weight update."""
+        if not self.wake_up_tag[GPU_MEMORY_TYPE_KV_CACHE]:
+            log("release_kv_cache_for_weight_update: kv_cache already released", rank=0)
+            return
+        tags = self._with_cuda_graph([GPU_MEMORY_TYPE_KV_CACHE])
+        for tag in tags:
+            self.wake_up_tag[tag] = False
+        await self._wait_for_idle()
+        obj = ReleaseMemoryOccupationReqInput(tags=tags)
         await self.infer_engine.tokenizer_manager.release_memory_occupation(obj, None)
+        log("SglangEngine release_kv_cache_for_weight_update done", rank=0)
+
+    async def resume_kv_cache_after_weight_update(self):
+        """Resume KV cache after distributed weight update."""
+        if self.wake_up_tag[GPU_MEMORY_TYPE_KV_CACHE]:
+            log("resume_kv_cache_after_weight_update: kv_cache already active", rank=0)
+            return
+        tags = self._with_cuda_graph([GPU_MEMORY_TYPE_KV_CACHE])
+        for tag in tags:
+            self.wake_up_tag[tag] = True
+        obj = ResumeMemoryOccupationReqInput(tags=tags)
+        await self.infer_engine.tokenizer_manager.resume_memory_occupation(obj, None)
+        log("SglangEngine resume_kv_cache_after_weight_update done", rank=0)
 
     @override
     def update_engine_weight_by_model_idx(self, rm_model_idx):
@@ -391,7 +535,8 @@ class SglangEngine(InferEngine):
     ):
         """Receive weights via NCCL broadcast from the training rank."""
         obj = UpdateWeightsFromDistributedReqInput(**update_info)
-        return await self.infer_engine.tokenizer_manager.update_weights_from_distributed(obj, None)
+        ret = await self.infer_engine.tokenizer_manager.update_weights_from_distributed(obj, None)
+        return ret
 
     async def destroy_weights_update_group(self, group_name):
         """Destroy the NCCL process group created by ``init_weights_update_group``."""
@@ -412,10 +557,10 @@ class SglangEngine(InferEngine):
             Save result.
         """
         ret = self.infer_engine.save_sharded_model(
-            params={
-                "path": save_ckpt_path,
-                "pattern": None,
-                "max_size": (16 * 1024**3),
-            }
+            **save_sharded_model_kwargs(
+                path=save_ckpt_path,
+                pattern=None,
+                max_size=(16 * 1024**3),
+            ),
         )
         return ret

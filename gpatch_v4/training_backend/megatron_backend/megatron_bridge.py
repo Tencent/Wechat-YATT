@@ -7,15 +7,11 @@ from megatron.core.utils import get_model_config
 
 try:
     from megatron.bridge import AutoBridge
-    from megatron.bridge.models.conversion.param_mapping import AutoMapping
-    from megatron.bridge.peft.canonical_lora import CanonicalLoRA
-    from megatron.bridge.peft.dora import DoRA
-    from megatron.bridge.peft.lora import LoRA, VLMLoRA
-except ImportError:
+except ImportError as e:
     print(
         "Megatron-Bridge package not found. Please install Megatron-Bridge with `pip install megatron-bridge`"
     )
-    raise
+    pass
 
 
 def _ensure_model_list(model):
@@ -29,6 +25,7 @@ def freeze_multimodal(
     freeze_vision_projection=False,
     freeze_audio_model=False,
     freeze_audio_qformer=False,
+    freeze_audio_projection=False,
 ):
     for model_chunk in _ensure_model_list(model):
         kwargs = {}
@@ -44,6 +41,8 @@ def freeze_multimodal(
             kwargs["freeze_audio_model"] = freeze_audio_model
         if "freeze_audio_qformer" in fn_kwargs:
             kwargs["freeze_audio_qformer"] = freeze_audio_qformer
+        if "freeze_audio_projection" in fn_kwargs:
+            kwargs["freeze_audio_projection"] = freeze_audio_projection
         model_chunk.freeze(**kwargs)
 
     return model
@@ -129,9 +128,10 @@ class LinearForLastLayer(torch.nn.Linear):
 
 def make_value_model(model):
     for model_chunk in _ensure_model_list(model):
+        model_chunk.share_embeddings_and_output_weights = False
         config = get_model_config(model_chunk)
         if hasattr(model_chunk, "output_layer"):
-            model.output_layer = LinearForLastLayer(
+            model_chunk.output_layer = LinearForLastLayer(
                 input_size=config.hidden_size,
                 output_size=1,
                 config=config,
@@ -143,8 +143,4 @@ __all__ = [
     "make_value_model",
     "freeze_multimodal",
     "freeze_moe_router",
-    "LoRA",
-    "VLMLoRA",
-    "DoRA",
-    "CanonicalLoRA",
 ]

@@ -45,6 +45,13 @@ class CheckpointConfig(MappingProtocol):
     save_ckpt_path: Optional[str] = field(default=None, metadata={"help": "Save model path"})
     no_load_optim: bool = field(default=False, metadata={"help": "Whether to load optimizer"})
     no_save_optim: bool = field(default=False, metadata={"help": "Whether to save optimizer"})
+    save_distributed_ep_shard: bool = field(
+        default=False,
+        metadata={
+            "help":
+                "Save DSV4/Qwen4Exp HF experts per EP partition without cross-EP gather; requires a shared output directory."
+        },
+    )
 
     load_ref_ckpt_path: Optional[str] = field(
         default=None, metadata={"help": "Reference ckpt load path"}
@@ -117,6 +124,16 @@ class CheckpointConfig(MappingProtocol):
                 "Whether to skip saving model weights to the checkpoint. "
                 "When enabled, model weights will be loaded from HF format via bridge during load_checkpoint."
                 "mcore_v0.13.1 not support skip_save_mcore_model=True, case metadata['distrib_optim_sharding_type'] != 'dp_reshardable' "
+                "注意：这个东西会导致断点续训时精度有损失，对训练影响很小，但导致确定性计算(apply_deterministic_mode)不准确"
+        }
+    )
+    save_merged_lora_weights: bool = field(
+        default=True,
+        metadata={
+            "help":
+                "When LoRA is active, additionally save merged (base+adapter) weights to "
+                "{export_dir}_merge for deployment. The unmerged base weights are always "
+                "saved to export_dir for checkpoint resume."
         }
     )
 

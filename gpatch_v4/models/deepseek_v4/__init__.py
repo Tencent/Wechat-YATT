@@ -25,13 +25,16 @@ try:
 except ImportError:
     DeepseekV4Config = None
 
-from .hp import apply_hp
+from .freeze_csa_indexer import freeze_csa_indexer_params
+from .hp import apply_hp, bind_dynamic_cp
 from .modeling_deepseek_v4 import DeepseekV4ForCausalLM
 from .router_replay import (
     RouterReplay,
     capture_routing_decisions,
     disable_router_replay,
     enable_router_replay,
+    extract_topk_layers,
+    get_topk_layer_indices,
     router_replay_ctx,
 )
 
@@ -40,8 +43,12 @@ __all__ = [
     "DeepseekV4ForCausalLM",
     "RouterReplay",
     "apply_hp",
+    "bind_dynamic_cp",
     "capture_routing_decisions",
     "disable_router_replay",
     "enable_router_replay",
+    "extract_topk_layers",
+    "freeze_csa_indexer_params",
+    "get_topk_layer_indices",
     "router_replay_ctx",
 ]
